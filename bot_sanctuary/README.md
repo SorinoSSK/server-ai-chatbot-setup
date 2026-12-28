@@ -238,6 +238,19 @@ Exits `0` on success, `1` on failure - check the container logs either way for d
 | SESSION_INBOX_MAX_SIZE | Bounds each `SessionWorker`'s own inbox (default 100). |
 | SESSION_SHUTDOWN_TIMEOUT_SECONDS | Maximum seconds to wait for each `SessionWorker` to finish on shutdown (default 30, `0` waits indefinitely). |
 
+#### Media Attachments
+
+| Variable | Purpose |
+|---------|---------|
+| MEDIA_MAX_BYTES | Largest single attachment this application will download (default 20971520, Telegram's own bot download limit). Larger files are rejected. |
+| MEDIA_DOWNLOAD_TIMEOUT_SECONDS | Time allowed for one download attempt, both per network read and in total (default 60). |
+| MEDIA_DOWNLOAD_MAX_ATTEMPTS | Total download attempts including the first (default 3, `1` disables retrying). Only transient failures are retried. |
+| MEDIA_DOWNLOAD_RETRY_DELAY_SECONDS | First backoff delay between attempts, doubled for each further retry and capped at 30 seconds (default 2). |
+| MEDIA_ALLOWED_HOSTS | Comma-separated hosts media may be downloaded from (default `api.telegram.org`). Must include the host of `telegram_gateway`'s `TELEGRAM_API_BASE_URL` if that is changed. |
+| MEDIA_ALLOWED_IMAGE_EXTENSIONS | Comma-separated extensions accepted for an `image_url` download (default `.jpg,.jpeg,.png,.webp,.gif`). Anything else is rejected before it is stored. |
+| MEDIA_ALLOWED_VIDEO_EXTENSIONS | Comma-separated extensions accepted for a `video_url` download (default `.mp4,.mov,.m4v,.webm,.mkv`). |
+| MEDIA_ALLOWED_FILE_EXTENSIONS | Comma-separated extensions accepted for a `file_url` download (default `.pdf,.txt,.md,.csv,.tsv,.json,.xml,.yaml,.yml,.log,.html,.rtf,.docx,.xlsx,.pptx,.py,.js,.ts,.java,.c,.cpp,.h,.go,.rs,.sql`). A photo or video sent as a document arrives as a file, so its extension must be listed here too. Archives and executables are deliberately not accepted by default. |
+
 #### Session Reset
 
 | Variable | Purpose |

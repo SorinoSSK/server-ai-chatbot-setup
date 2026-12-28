@@ -24,6 +24,7 @@ Tracks the design goals of `telegram_gateway`, the Telegram-facing service that 
 | 12 | `delivery_failed` retry versus `completed`, and message length | 🟡 Ongoing | P2 | Length guard on the caption overflow message (TG-03) |
 | 13 | `billing_exhausted` message and button | 🔴 Open | P2 | Decide what the button click should do (TG-07) |
 | 14 | Captioned media accepted as input, not a draft | 🟡 Ongoing | P1 | Test against a live bot (TG-01) |
+| 15 | Stable `memory_id` for long-term memory | 🔴 Open | P2 | Mint and send `memory_id` (TG-11), once BS-33 is approved |
 
 **Action list: everything still to resolve, highest priority first.** The ID on each row is repeated on the matching bullet in its section.
 
@@ -39,8 +40,9 @@ Tracks the design goals of `telegram_gateway`, the Telegram-facing service that 
 | TG-08 | P2 | CHECK | Section 4's root-cause text says the loop advances whether or not the button is pressed, but `_draft_loop()` now closes an unanswered cycle. Confirm current behaviour and correct section 4 before TG-02 | 4 |
 | TG-09 | P2 | BUILD | Give `coding_allowed` its own whitelist variable (needs the name, a P3 question) | 3 |
 | TG-10 | P2 | BUILD | Implement the `billing_exhausted` branch and button (after TG-07) | 13 |
+| TG-11 | P2 | BUILD | Mint a stable `memory_id` per chat that `reset_session()` never clears, and send it on every payload that carries `session_id` (blocked by `bot_sanctuary` BS-33) | 15 |
 
-**P3, optional or whenever convenient:** §1 retire `session_cleared`, roll back the `_push_task()` mapping on failure; §2 the unsignalled-reset behaviour; §3 name of the new whitelist variable, `coding_allowed` on other payload types; §5 Redis retry default; §7 concurrency load test; §11 other button purposes; §13 button label, wording, TTL, second press, `answerCallbackQuery`, a live look at the generic display; §14 captioned albums, edited media without a caption, removing the old caption code from the draft path.
+**P3, optional or whenever convenient:** §1 retire `session_cleared`, roll back the `_push_task()` mapping on failure; §2 the unsignalled-reset behaviour; §3 name of the new whitelist variable, `coding_allowed` on other payload types; §5 Redis retry default; §7 concurrency load test; §11 other button purposes; §13 button label, wording, TTL, second press, `answerCallbackQuery`, a live look at the generic display; §14 captioned albums, edited media without a caption, removing the old caption code from the draft path; §15 a forget path for memory, the reset notice wording.
 
 ---
 
@@ -439,3 +441,27 @@ Tracks the design goals of `telegram_gateway`, the Telegram-facing service that 
 - 🔴 **P3 · BUILD** Deferred, optional: drop the now-unused caption handling from the draft code once no old draft can exist.
 
 **Technical notes:** `utils_telegram/gateway_inbound.py` (`_handle_update()`, `_extract_media()`), `utils_redis/database.py` (`create_chat_draft()`), `README.md`, `CODE_SEQUENCE_DIAGRAM.md`.
+
+---
+
+## 15. Stable `memory_id` for long-term memory
+
+**Status:** 🔴 Open
+
+**In short:** Requested 2026-11-09 as the gateway half of `bot_sanctuary/CODE_TODO.md` section 20. `bot_sanctuary` needs a key per chat that survives a session reset, so it can keep a long-term memory. `session_id` cannot serve, because `reset_session()` deletes it by design, and `chat_id` cannot be sent, because the orchestrator is identity-blind. Planned, not built.
+
+**Decided (plan, pending `bot_sanctuary` BS-33 approval)**
+- A new Redis key `memory:<chat_id>` holds an opaque `uuid4().hex` `memory_id` with no TTL, created lazily the same way `_get_or_create_session()` creates `session:<chat_id>` (`nx=True`, re-read on a lost race).
+- `reset_session()` does not touch it, because a session reset clears short-term state only. Redis already persists it through AOF (`compose.dev.yml`).
+- `memory_id` is added beside `session_id` on every payload that already carries one, at the same five call sites that call `generate_session()`: `gateway_inbound.py` (two), `poll_response_handler.py` (two) and `error_handling.py::push_tier1_delivery_failed()`. The `task_id` path resolves `chat_id` from the task mapping first, as `generate_session(task_id=...)` does.
+- A missing `memory_id` is harmless on the other side, so this can ship before or after `bot_sanctuary`.
+
+**Open**
+- 🔴 **P2 · BUILD** [TG-11] Add `get_or_create_memory_id(chat_id=None, task_id=None)` to `utils_redis/database.py` and the `memory_id` field at the five call sites above. Update the payload sections of `README.md` and `CODE_SEQUENCE_DIAGRAM.md`. Blocked by `bot_sanctuary` BS-33.
+- 🔴 **P3 · DECIDE** A forget path. Memory has no expiry, so a user or admin needs a way to erase it: delete `memory:<chat_id>` and push a new `memory_clear` event carrying the old `memory_id`, so `bot_sanctuary` deletes the file. Open: the command phrase, and whether it is whitelisted like `SESSION_RESET_ALLOWED_CHAT_IDS` or open to every user for their own chat.
+- 🔴 **P3 · DECIDE** Whether `RESET_NOTICE_MESSAGE` ("let's start fresh") should change once memory exists, since the bot will no longer forget the user after a reset.
+
+**Context**
+- No other gateway change is needed for `bot_sanctuary`'s restart fixes (its BS-34 to BS-36). `session:<chat_id>` already survives a gateway or Redis restart, and `bot_started` only resolves resets that were already pending. Once BS-36 lands, crash recovery on the other side stops sending a broad `session_reset`, so a crash will no longer reset every chat here.
+
+**Technical notes:** `utils_redis/database.py` (`_get_or_create_session()`, `generate_session()`, `reset_session()`), `utils_telegram/gateway_inbound.py`, `utils_telegram/utilities/poll_response_handler.py`, `utils_queue/error_handling.py`, `README.md`, `CODE_SEQUENCE_DIAGRAM.md`.

@@ -167,7 +167,7 @@ class Settings:
         # AGENT_QUERY_TIMEOUT_SECONDS is also the one shared per-query timeout for every one-shot provider path:
         # claude_interface.py's own API path, and qwen_interface.py's/deepseek_interface.py's HTTP calls (each
         # adds a 10s margin for its own outer bound) - one value across all providers, not one per provider.
-        DEFAULT_AGENT_QUERY_TIMEOUT_SECONDS                     = 120
+        DEFAULT_AGENT_QUERY_TIMEOUT_SECONDS                     = 900
         DEFAULT_AGENT_SHUTDOWN_TIMEOUT_SECONDS                  = 30
         self.AGENT_QUERY_TIMEOUT_SECONDS                        = get_env_int("AGENT_QUERY_TIMEOUT_SECONDS", DEFAULT_AGENT_QUERY_TIMEOUT_SECONDS)
         self.AGENT_SHUTDOWN_TIMEOUT_SECONDS                     = get_env_int("AGENT_SHUTDOWN_TIMEOUT_SECONDS", DEFAULT_AGENT_SHUTDOWN_TIMEOUT_SECONDS)
@@ -270,6 +270,48 @@ class Settings:
         DEFAULT_SESSION_INBOX_MAX_SIZE                          = 100
         self.SESSION_INBOX_MAX_SIZE                             = get_env_int("SESSION_INBOX_MAX_SIZE", DEFAULT_SESSION_INBOX_MAX_SIZE)
         self.SESSION_DIR                                        = self.DATA_DIR / "sessions"
+
+        # Media Attachments (see utils_session/media_download.py, §19 "Media attachments", CODE_TODO.md)
+        # Downloaded attachments live in <SESSION_DIR>/<session_id>/<SESSION_FILES_DIRNAME>/, a sibling of the per-Call chat directories, so clear_session_directory() and the startup sweep remove them with the session. Fixed layout, not environment-driven.
+        # MEDIA_MAX_BYTES defaults to Telegram's own 20 MB bot download limit.
+        # MEDIA_DOWNLOAD_TIMEOUT_SECONDS bounds both a single network read and one attempt's total time.
+        # MEDIA_DOWNLOAD_MAX_ATTEMPTS is the total number of attempts including the first. 1 disables retrying. Only transient failures are retried, never a timeout.
+        # MEDIA_ALLOWED_HOSTS limits where a media URL may point, because the URL embeds telegram_gateway's bot token. Add the host of telegram_gateway's TELEGRAM_API_BASE_URL if it is not Telegram's own.
+        self.SESSION_FILES_DIRNAME                              = "files"
+        DEFAULT_MEDIA_MAX_BYTES                                 = 20 * 1024 * 1024
+        DEFAULT_MEDIA_DOWNLOAD_TIMEOUT_SECONDS                  = 60
+        DEFAULT_MEDIA_DOWNLOAD_MAX_ATTEMPTS                     = 3
+        DEFAULT_MEDIA_DOWNLOAD_RETRY_DELAY_SECONDS              = 2
+        DEFAULT_MEDIA_ALLOWED_HOSTS                             = "api.telegram.org"
+        self.MEDIA_MAX_BYTES                                    = get_env_int("MEDIA_MAX_BYTES", DEFAULT_MEDIA_MAX_BYTES)
+        self.MEDIA_DOWNLOAD_TIMEOUT_SECONDS                     = get_env_int("MEDIA_DOWNLOAD_TIMEOUT_SECONDS", DEFAULT_MEDIA_DOWNLOAD_TIMEOUT_SECONDS)
+        self.MEDIA_DOWNLOAD_MAX_ATTEMPTS                        = get_env_int("MEDIA_DOWNLOAD_MAX_ATTEMPTS", DEFAULT_MEDIA_DOWNLOAD_MAX_ATTEMPTS)
+        self.MEDIA_DOWNLOAD_RETRY_DELAY_SECONDS                 = get_env_int("MEDIA_DOWNLOAD_RETRY_DELAY_SECONDS", DEFAULT_MEDIA_DOWNLOAD_RETRY_DELAY_SECONDS)
+        self.MEDIA_ALLOWED_HOSTS                                = get_env_list("MEDIA_ALLOWED_HOSTS", DEFAULT_MEDIA_ALLOWED_HOSTS)
+
+        # Media Attachments - fixed download internals, not environment-driven.
+        # MEDIA_CHUNK_BYTES is how much of a response is read at a time, MEDIA_MAX_BACKOFF_SECONDS caps any single wait between download attempts.
+        # MEDIA_EXTENSION_PATTERN is the only shape of file extension a download may be stored under, and MEDIA_UNSAFE_FILENAME_CHARACTERS matches every character replaced when a task_id is used in a filename.
+        self.MEDIA_CHUNK_BYTES                                  = 64 * 1024
+        self.MEDIA_MAX_BACKOFF_SECONDS                          = 30
+        self.MEDIA_EXTENSION_PATTERN                            = re.compile(r"^\.[a-z0-9]{1,8}$")
+        self.MEDIA_UNSAFE_FILENAME_CHARACTERS                   = re.compile(r"[^A-Za-z0-9_-]")
+
+        # Media Attachment Whitelists (see utils_session/media_download.py)
+        # The file extensions a download may be stored under, one list per kind telegram_gateway can send: image_url, video_url and file_url. An extension not listed for its kind is rejected before anything is written.
+        # The gateway classifies purely by Telegram message field and supplies no filename or MIME type, so this is the only type check, and it looks at the extension alone. It does not inspect the content.
+        # A photo or video sent as a document arrives as a file, so it is checked against the file list, not the image or video list. Add its extensions to MEDIA_ALLOWED_FILE_EXTENSIONS to accept it.
+        # Deliberately excluded: archives (zip, rar, 7z, tar, gz), executables and installers (exe, msi, apk, bat, cmd, sh, dll, so, jar) and Office macro formats (docm, xlsm, pptm).
+        # Image defaults follow OpenAI's documented image input formats (PNG, JPEG, WEBP, GIF). Qwen's accepted formats are unconfirmed (BS-32).
+        # Each value is a comma-separated list. A leading dot is optional and case is ignored.
+        DEFAULT_MEDIA_ALLOWED_IMAGE_EXTENSIONS                  = ".jpg,.jpeg,.png,.webp,.gif"
+        DEFAULT_MEDIA_ALLOWED_VIDEO_EXTENSIONS                  = ".mp4,.mov,.m4v,.webm,.mkv"
+        DEFAULT_MEDIA_ALLOWED_FILE_EXTENSIONS                   = ".pdf,.txt,.md,.csv,.tsv,.json,.xml,.yaml,.yml,.log,.html,.rtf,.docx,.xlsx,.pptx,.py,.js,.ts,.java,.c,.cpp,.h,.go,.rs,.sql"
+        self.MEDIA_ALLOWED_EXTENSIONS                           = {
+            "image": get_env_extensions("MEDIA_ALLOWED_IMAGE_EXTENSIONS", DEFAULT_MEDIA_ALLOWED_IMAGE_EXTENSIONS),
+            "video": get_env_extensions("MEDIA_ALLOWED_VIDEO_EXTENSIONS", DEFAULT_MEDIA_ALLOWED_VIDEO_EXTENSIONS),
+            "file": get_env_extensions("MEDIA_ALLOWED_FILE_EXTENSIONS", DEFAULT_MEDIA_ALLOWED_FILE_EXTENSIONS)
+        }
 
         # Repository Workspace (see §6 "Workspace / repository access", CODE_TODO.md - Phase 1, 2026-09-23)
         # A persistent, per-repository git workspace, deliberately a sibling of SESSION_DIR under DATA_DIR, not
@@ -400,6 +442,23 @@ def get_env_list(name: str, default: str = "") -> "tuple[str, ...]":
         """
         raw_value = os.getenv(name) or default
         return tuple(entry.strip() for entry in raw_value.split(",") if entry.strip())
+
+def get_env_extensions(name: str, default: str = "") -> "frozenset[str]":
+        """
+        Reads a comma-separated environment variable of file extensions into a normalised set.
+
+        Args:
+            name (str):
+                Environment variable name.
+
+            default (str, optional):
+                Fallback raw comma-separated value if unset. Defaults to "" (an empty set).
+
+        Returns:
+            frozenset[str]:
+                Each entry lower-cased with exactly one leading dot, so "PNG", ".png" and "..png" all become ".png".
+        """
+        return frozenset("." + entry.lstrip(".").lower() for entry in get_env_list(name, default) if entry.lstrip("."))
 
 def get_env_timezone(name: str, default: str) -> ZoneInfo:
         """

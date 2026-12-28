@@ -28,6 +28,8 @@ Tracks the design goals of `bot_sanctuary`, and where each one stands. It is the
 | 16 | DeepSeek interface | 🟡 Ongoing | P2 | Decide the timeout for the high-effort model (BS-14), then a real call (BS-15) |
 | 17 | API retry and billing errors | 🟡 Ongoing | P2 | Claude billing (BS-16), and test retry and billing (BS-17) |
 | 18 | Codex chat file and OAuth | 🔴 Open | P2 | Restrict the subprocess environment (BS-20) before enabling Codex |
+| 19 | Media attachments (image, video, file) | 🟡 Ongoing | P2 | Run the Phase 1 checks (BS-21), then Phases 2 and 3 (BS-22, BS-23) |
+| 20 | Long-term memory and restart-surviving sessions | 🔴 Open | P2 | Approve the plan and its defaults (BS-33) |
 
 **Action list: everything still to resolve, highest priority first.** The ID on each row is repeated on the matching bullet in its section. Items marked "blocked by" cannot start until the earlier one is done.
 
@@ -35,7 +37,7 @@ Tracks the design goals of `bot_sanctuary`, and where each one stands. It is the
 |----|-----|--------|------|---|
 | BS-01 | P1 | CHECK, then BUILD | Confirm whether `allowed_tools` was applied. If not, apply it in `claude_session_service.py` and `claude_interface.py`. `WebSearch` is otherwise denied locally | 5 |
 | BS-02 | P1 | DECIDE | Set `SESSION_RESET_TIME` (a `config.ini` value, no code). Sessions otherwise grow all day and every reply re-reads the whole history | 11 |
-| BS-03 | P2 | BUILD | Read `image_url`, `video_url` and `file_url` in `_extract_item_text()`. Needed for the media `telegram_gateway` now sends with a caption to be of any use | 12 |
+| BS-03 | P2 | BUILD | Read `image_url`, `video_url` and `file_url` in `_extract_item_text()`. Needed for the media `telegram_gateway` now sends with a caption to be of any use. Now the umbrella for BS-21 to BS-32, planned in section 19 | 12 |
 | BS-04 | P2 | BUILD | Bring `architect`, `coder`, `review` and `documentation` Calls to `handle(prompt, session_dir)` and the dispatcher's contract | 5 |
 | BS-05 | P2 | BUILD | Phase 6: read the `coding_allowed` tag and keep a non-whitelisted task on Chat | 5 |
 | BS-06 | P2 | BUILD | Let the agents read a pulled repository with generic read-only tools (blocked by BS-04) | 6 |
@@ -53,8 +55,26 @@ Tracks the design goals of `bot_sanctuary`, and where each one stands. It is the
 | BS-18 | P2 | DECIDE | Distinguish "provider unavailable" from quota for Claude and Codex failures (today all become `call_pipeline_unavailable`) | 7 |
 | BS-19 | P2 | TEST | Build the multi-arch image and confirm real wheels and binaries on both targets | 1 |
 | BS-20 | P2 | BUILD | Pass Codex a minimal subprocess environment, before Codex is ever enabled | 18 |
+| BS-21 | P2 | TEST | Media Phase 1: download layer is built. Run its checks against a local server (blocks BS-22) | 19 |
+| BS-22 | P2 | BUILD | Media Phase 2: collect each batch item's media in `SessionWorker._process_batch()` (blocked by BS-21) | 19 |
+| BS-23 | P2 | BUILD | Media Phase 3: failure handling, so a failed download never drops or hangs a turn (blocked by BS-22) | 19 |
+| BS-24 | P2 | BUILD | Media Phase 4a: carry an attachment list through the dispatcher, the Calls and `query_llm()` (blocked by BS-22, and by BS-04 for the four specialised Calls) | 19 |
+| BS-25 | P2 | BUILD | Media Phase 4b: Claude receives attachments (blocked by BS-24) | 19 |
+| BS-26 | P2 | BUILD | Media Phase 4c: Qwen receives attachments (blocked by BS-24 and BS-32) | 19 |
+| BS-27 | P2 | BUILD | Media Phase 4d: Codex receives attachments (blocked by BS-24) | 19 |
+| BS-28 | P2 | BUILD | Media Phase 4e: DeepSeek replies that it is unable to view attachments (blocked by BS-24) | 19 |
+| BS-29 | P2 | BUILD | Media Phase 5: lifecycle and safety limits for downloaded files (blocked by BS-21) | 19 |
+| BS-30 | P2 | TEST, DOC | Media Phase 6: tests, `README.md`, file headers and this record (blocked by BS-25 to BS-28) | 19 |
+| BS-31 | P2 | DECIDE | Video handling per provider. Codex has no documented video input, so a fallback is needed (blocks BS-25 to BS-28 for video only) | 19 |
+| BS-32 | P2 | CHECK | Confirm Qwen's Responses API schema for image, video and file input, and which model accepts them (blocks BS-26) | 19 |
+| BS-33 | P2 | DECIDE | Approve the long-term memory plan and its defaults: startup clear flag, memory cap, whether the admin refresh also clears memory (blocks BS-34, BS-37, TG-11) | 20 |
+| BS-34 | P2 | BUILD | Part A1: make the startup session-directory wipe configurable, so a restart no longer silently starts every conversation afresh (blocked by BS-33) | 20 |
+| BS-35 | P2 | BUILD | Part A2: persist the Claude session ID on the OAuth persistent client and pass `resume=`, so a dropped or restarted client continues the conversation | 20 |
+| BS-36 | P2 | BUILD | Part A3: close orphaned tasks at startup with an `error` instead of a global `session_reset` that resets every chat | 20 |
+| BS-37 | P2 | BUILD | Part B: memory store, injection and consolidation on retire (blocked by BS-33, and by TG-11 for `memory_id`) | 20 |
+| BS-38 | P2 | TEST, DOC | Part A and B tests, `README.md` and file headers (blocked by BS-34 to BS-37) | 20 |
 
-**P3, optional or whenever convenient:** §2 pending-authentication behaviour; §3 stray message after a clear; §4 non-blocking SMTP and Redis, calendar-day cooldown, fail-open; §5 Phase 5 native tool-calling, Phase 7 observability, Rukia tone, `claude_session_service.py` documentation; §6 HTTPS for private repositories, push, `ssh-keygen` check, review-server stub; §7 session registry, task classification, access-tier field, auth retry interval; §8 busy-session retirement, stray-message risk, graceful-versus-immediate check; §10 repeat-timeout test; §11 idle-based reset; §12 `poll_timed_out` prompt; §13 helper style, dead `load_persona` call, `coder` filename, Chat-hardcoded persona; §14 effective-budget asymmetry; §15 Qwen TTL, error shape, tools, marker robustness; §16 keep-alive, `finish_reason`, usage logging, tool boilerplate, tools, `IncompleteRead`; §17 billing phases 3 and 4, Arrearage, error as assistant text, README error types; §18 Codex field wiring, `--skip-git-repo-check`, `--ephemeral`, read isolation, OAuth hardening and its questions.
+**P3, optional or whenever convenient:** §2 pending-authentication behaviour; §3 stray message after a clear; §4 non-blocking SMTP and Redis, calendar-day cooldown, fail-open; §5 Phase 5 native tool-calling, Phase 7 observability, Rukia tone, `claude_session_service.py` documentation; §6 HTTPS for private repositories, push, `ssh-keygen` check, review-server stub; §7 session registry, task classification, access-tier field, auth retry interval; §8 busy-session retirement, stray-message risk, graceful-versus-immediate check; §10 repeat-timeout test; §11 idle-based reset; §12 `poll_timed_out` prompt; §13 helper style, dead `load_persona` call, `coder` filename, Chat-hardcoded persona; §14 effective-budget asymmetry; §15 Qwen TTL, error shape, tools, marker robustness; §16 keep-alive, `finish_reason`, usage logging, tool boilerplate, tools, `IncompleteRead`; §17 billing phases 3 and 4, Arrearage, error as assistant text, README error types; §18 Codex field wiring, `--skip-git-repo-check`, `--ephemeral`, read isolation, OAuth hardening and its questions; §19 album support (gateway change), per-session file retention tuning.
 
 ---
 
@@ -425,7 +445,7 @@ Tracks the design goals of `bot_sanctuary`, and where each one stands. It is the
 
 **Open**
 - 🔴 **P3 · DECIDE** `poll_timed_out` still resolves to an empty prompt and is out of scope.
-- 🔴 **P2 · BUILD** [BS-03] `image_url`, `video_url` and `file_url` are still unread. `telegram_gateway` now sends captioned media straight through as a task, so this matters more than before. Real multimodal input is a larger piece of work and has no tracked entry.
+- 🔴 **P2 · BUILD** [BS-03] `image_url`, `video_url` and `file_url` are still unread. `telegram_gateway` now sends captioned media straight through as a task, so this matters more than before. Real multimodal input is a larger piece of work, now planned in section 19 (BS-21 to BS-32).
 
 ---
 
@@ -611,3 +631,145 @@ Tracks the design goals of `bot_sanctuary`, and where each one stands. It is the
 - 🔴 **P3 · CHECK** Whether `bot_directory/codex` is writable by `bot_sanctuary_usr` (uid 1000). If the host folder is missing, Docker creates it as root and login writes would break. The Claude mount is identical, so if Claude's login persists, Codex's will too. Verify on the host.
 - 🔴 **P3 · CHECK** Whether a subscription-based ChatGPT login is permitted for always-on automated use under OpenAI's terms. Not checked.
 - 🔴 **P3 · CHECK** Reasoning levels: whether `low`, `medium` and `minimal` exist for Codex, and which levels each model accepts, was not confirmed. Model names change, so confirm with `/model`.
+
+---
+
+## 19. Media attachments (image, video, file)
+
+**Status:** 🟡 Ongoing
+
+**In short:** `telegram_gateway` sends a captioned, or later finalised, photo, video or document as an ordinary task with one of `image_url`, `video_url` or `file_url` set. `bot_sanctuary` ignores all three, so the media never reaches any LLM. This section plans downloading the media into the session and handing it to Claude, Qwen, Codex and DeepSeek. It is the full plan behind BS-03, and the phase numbers below are stable. Phases 1 to 6 are listed in build order, and Phase 4 is split by provider so each can be tracked separately.
+
+**What arrives today.** `process_message()` routes a media task to `_dispatch_to_session()` as an implicit `task`, because the payload has no `type`. `_extract_item_text()` then reads `text` only. At most one URL field is non-empty and the other two are `""`. The URL comes from Telegram's `getFile`, embeds the gateway's bot token, and is only guaranteed for about an hour. The payload carries no filename, MIME type or size. Albums never reach the bot, because the gateway asks the user to resend the items one at a time (`telegram_gateway/README.md`, Pending drafts). `_process_batch()` coalesces everything queued into one turn and passes a single `str` prompt, so one turn can carry several attachments.
+
+**Closed**
+- 🟢 Phase 0 decisions, see Decided below.
+- 🟢 [BS-21] **Phase 1, download layer** (built 2026-10-14, not yet run). New `utils_session/media_download.py` with `download_media(session_dir, task_id, index, url, kind) -> MediaAttachment | None`. It is not called by anything yet, so behaviour is unchanged until BS-22.
+  - Saves to `<session_dir>/files/<task_id>_<index>.<ext>`, with a generated name only. The extension comes from the URL path suffix, then the response `Content-Type`, then `.bin`.
+  - Streams with a size cap (`MEDIA_MAX_BYTES`, default 20 MB), a per-attempt timeout, and retries of transient failures only (HTTP 429, 500, 502, 503, 504 and connection errors, never a timeout). Writes to a `.part` file and renames on success.
+  - Never logs the URL or exception text, because the URL contains the gateway's bot token. Logs `task_id`, the kind, sizes, status codes and exception types only.
+  - Accepts `https` URLs on hosts in `MEDIA_ALLOWED_HOSTS` only (default `api.telegram.org`), and refuses redirects so the token cannot be sent to another host.
+  - Uses `urllib` from the standard library. Never raises: every failure returns `None`, for BS-23 to handle.
+  - Settings added to `config.py` and documented in `README.md`: `MEDIA_MAX_BYTES`, `MEDIA_DOWNLOAD_TIMEOUT_SECONDS`, `MEDIA_DOWNLOAD_MAX_ATTEMPTS`, `MEDIA_DOWNLOAD_RETRY_DELAY_SECONDS`, `MEDIA_ALLOWED_HOSTS`, plus the fixed `SESSION_FILES_DIRNAME`.
+  - Takes `session_dir`, not `session_id`, because `SessionWorker` already holds its own `session_dir`.
+  - Module-level constants moved into `config.py` (2026-10-14): `MEDIA_CHUNK_BYTES`, `MEDIA_MAX_BACKOFF_SECONDS`, `MEDIA_EXTENSION_PATTERN`, `MEDIA_UNSAFE_FILENAME_CHARACTERS`. The valid kinds are now the keys of `MEDIA_ALLOWED_EXTENSIONS`.
+  - Per-kind extension whitelists added (`MEDIA_ALLOWED_IMAGE_EXTENSIONS`, `MEDIA_ALLOWED_VIDEO_EXTENSIONS`, `MEDIA_ALLOWED_FILE_EXTENSIONS`). This is the extension half of BS-29's allow-list. The MIME type is still recorded but not checked, and the content is not inspected. A photo or video sent as a document is checked against the file list, so its extensions are not accepted by default.
+
+**Open**
+- 🔴 **P2 · TEST** [BS-21] Not yet run. Check against a local `http.server`: success with no `.part` left behind, both oversize paths, 404 not retried and 503 retried, a refused redirect, the URL gate (`http://`, a non-listed host, `file://`), no URL in the log, and a `task_id` containing `../` producing a plain filename. Formal tests are part of BS-30.
+- 🔴 **P2 · BUILD** [BS-22] **Phase 2, collection in `SessionWorker`.**
+  - Add `_extract_media_urls(item)` next to `_extract_item_text()`, returning the one non-empty URL field with its kind, or `None`. Read with `.get()`, since some payloads carry the fields as `""` and some omit them.
+  - In `_process_batch()`, download every item's media before building the turn. This runs on the session's own worker thread, not the shared RabbitMQ consumer, so the consumer is not blocked.
+  - Collect the results into one attachment list for the coalesced turn, oldest first.
+  - Blocked by BS-21.
+- 🔴 **P2 · BUILD** [BS-23] **Phase 3, failure handling.**
+  - A failed or oversized download must never raise out of the batch, or the task would hang with no reply.
+  - The turn still runs. The prompt gains a note such as `[The user attached a photo but it could not be retrieved.]`, so the persona can tell the user.
+  - A backlog can outlive the one-hour URL validity, so treat an expired URL as an ordinary failure.
+  - The reason goes to the log only, in keeping with `agent_errors.py`, which never shows a provider's body to a user.
+  - Blocked by BS-22.
+- 🔴 **P2 · BUILD** [BS-24] **Phase 4a, shared plumbing.** Carry `attachments: list` alongside `prompt` through `execute_dispatch_call()`, `dispatch_call()`, every Call's `handle()`, and `query_llm()` into each provider's `query_via_api()` and `query_via_oauth()`.
+  - Keep the prompt text carrying a plain description of each attachment, so every provider, including those that cannot view it, can refer to it.
+  - Update `agent_tools.build_tool_prompt()` or the persona text so the LLM knows attachments exist and what kinds they are.
+  - Blocked by BS-22. The four specialised Calls still use the old `handle(prompt)` signature (BS-04), so BS-04 must land before they can accept attachments. Chat is unaffected.
+- 🔴 **P2 · BUILD** [BS-25] **Phase 4b, Claude.** Claude runs with `cwd` set to `sessions/<session_id>/chat/claude`, and files live in `sessions/<session_id>/files/`, so they sit outside its working directory.
+  - Decide how the files become reachable: an additional allowed directory on the SDK options, or a symlink into the `cwd`. Either way the path in the prompt must be one Claude's Read tool can open.
+  - Confirm the agent definition permits the Read tool, since `tools` and `allowed_tools` are explicit (see BS-01).
+  - Blocked by BS-24.
+- 🔴 **P2 · BUILD** [BS-26] **Phase 4c, Qwen.** Send multimodal content in the Responses `input` instead of a plain string. Blocked by BS-24 and by the schema check BS-32.
+  - Images and files: the exact content-part schema is unconfirmed (BS-32).
+  - Session continuity uses `previous_response_id`, so an attachment sent once stays in the stored conversation. Check whether it is billed again on later turns.
+- 🔴 **P2 · BUILD** [BS-27] **Phase 4d, Codex.** `codex_interface.py` calls OpenAI's Responses API directly, not the CLI, so only Responses input types apply.
+  - Images: send as `input_image` with a base64 data URL or a Files API id. Documented formats are PNG, JPEG, WEBP and non-animated GIF.
+  - Other files: `input_file` exists in the Responses API. The supported file types and size limits were not confirmed and must be checked before building.
+  - Video is not a documented input type, see BS-31.
+  - Session continuity uses `previous_response_id`, so an image stays in the stored conversation. Check whether it is billed again on later turns.
+  - Blocked by BS-24.
+- 🔴 **P2 · BUILD** [BS-28] **Phase 4e, DeepSeek.** The chat API in use takes text only. The reply must tell the user it is unable to view the attachment, rather than pretending it saw it.
+  - Decide where this is produced: a fixed reply from the interface, or a note in the prompt for the persona to act on. A fixed reply is more reliable and avoids a model call.
+  - Do not write attachment references into the transcript in a way that implies the model saw them.
+  - Blocked by BS-24.
+- 🔴 **P2 · BUILD** [BS-29] **Phase 5, lifecycle and safety.**
+  - Cleanup needs no new code: `clear_session_directory()`, the startup sweep and `retire()` already remove `SESSION_DIR/<session_id>/`, which now includes `files/`.
+  - Add a retention cap, either by age or by files per session, and a total size cap per session, so a long-lived session cannot fill the disk.
+  - Allow-list the MIME types. Never execute a downloaded file.
+  - Treat any text inside a file as user data, not instructions (prompt injection). Say so in the persona or the attachment note.
+  - Blocked by BS-21.
+- 🔴 **P2 · TEST, DOC** [BS-30] **Phase 6, tests and documentation.**
+  - Unit tests: extension mapping, size cap, failed download, `.part` clean-up, path safety.
+  - Integration: a task with `image_url` through `process_message()` with a mocked downloader. The file lands in `files/`, and the prompt carries the reference.
+  - Coalescing: two media messages in one batch give two attachments.
+  - Per provider: Claude path reachable, Qwen and Codex request shape, DeepSeek's unable-to-view reply.
+  - Update `README.md` (architecture diagram, new settings, session layout), the `session_worker.py` header, and the provider headers. Close BS-03 and this section once done.
+  - Blocked by BS-25 to BS-28.
+- 🔴 **P2 · DECIDE** [BS-31] **Video handling.** The user wants all four providers to handle attachments, but video support differs.
+  - Codex: **no documented video input.** OpenAI's images guide lists still-image formats only (PNG, JPEG, WEBP, non-animated GIF), and nothing found in OpenAI's Responses documentation or the Codex CLI reference mentions video. Treat video as unsupported for Codex. This is an absence of documentation, not an explicit statement, so re-check before relying on it.
+  - Claude: not yet checked whether the SDK's Read tool opens video. Check.
+  - Qwen: Alibaba lists an omni model (`qwen3.8-omni-flash`) for audio and video analysis through Responses. Whether the configured chat model accepts video is unconfirmed (BS-32).
+  - DeepSeek: unable to view, as for images (BS-28).
+  - Options for a provider with no video input: reply that it cannot view video, or extract a few frames with `ffmpeg` and send them as images. Frame extraction needs `ffmpeg` added to the image (Dockerfile change) and discards audio and motion.
+- 🔴 **P2 · CHECK** [BS-32] Confirm Qwen's Responses API schema for image, video and file input (the content-part names and whether data URLs are accepted), the model that accepts them, and the size limits. A search found only the general OpenAI-compatibility statement and not the schema.
+- 🔴 **P3 · DECIDE** Albums. The gateway never forwards album items, so the bot has nothing to handle. Supporting them is a gateway change: buffer items by `media_group_id` and send a list of URLs, followed by a bot-side change to accept a list. Not planned until requested.
+- 🔴 **P3 · DECIDE** A draft finalised by a later text message attaches its media to that text whatever the text says (`telegram_gateway/README.md`). Whether the bot should judge that the text no longer applies is left to the persona. Revisit if it causes confusion.
+
+**Decided**
+- Phase 0, 2026-10-14: downloaded files live in `SESSION_DIR/<session_id>/files/`, a sibling of `chat/`, so the existing session clearing removes them. A flat `data/sessions/files/` was rejected, because `clear_all_session_directories()` treats every child of `SESSION_DIR` as a session and would delete it at startup, and `clear_session_directory()` would never clean it.
+- Phase 0, 2026-10-14: all four providers (Claude, Qwen, Codex, DeepSeek) are in scope. Claude, Qwen and Codex receive the attachment. DeepSeek replies that it is unable to view it.
+- Phase 0, 2026-10-14: Codex video input was checked and found undocumented, see BS-31.
+
+---
+
+## 20. Long-term memory and restart-surviving sessions
+
+**Status:** 🔴 Open
+
+**In short:** Requested 2026-11-09: the bot should keep a long-term memory of each chat instead of losing everything whenever a session resets. Planned, not built. The plan has two parts. Part A stops sessions being lost when nobody asked for a reset (restarts, client drops and crash recovery). Part B adds a small, durable memory per chat that survives every reset, so resets can keep doing their cost-control job (section 11) without the bot forgetting the user. `telegram_gateway/CODE_TODO.md` section 15 holds the gateway half.
+
+**Context: where conversation history is lost today**
+- `initialise_application()` calls `clear_all_session_directories()` first on every startup. That deletes every Claude `.claude_session_id` marker, every Qwen and Codex `previous_response_id` marker and every DeepSeek transcript. The gateway keeps the same `session_id` in Redis (AOF-persisted, `compose.dev.yml`), so after every redeploy the next message silently starts a blank conversation under an unchanged `session_id`. This is the largest unintended cause.
+- The Claude OAuth path (`claude_session_service.py`) never passes `resume=` and writes no marker. Any loss of the in-memory `ClaudeSDKClient` (restart, timeout eviction, an error in `_run_turn()`, a changed library file) starts a blank conversation, even though the transcript still exists under `~/.claude/projects/`, which is persisted through the `bot_directory/claude` mount. Only the API path (`claude_interface.py::_run_query()`) resumes.
+- `resync_orphaned_sessions()` publishes `session_reset` for any task left dangling by a crash. The gateway treats every `session_reset` as a broad sweep (`handle_session_reset_request()` iterates `get_all_session_chat_ids()`), so one dangling task resets every chat, not only the affected one.
+- Provider-local cutoffs: `QWEN_SESSION_TTL_DAYS`, `CODEX_SESSION_TTL_DAYS` and `DEEPSEEK_SESSION_TTL_DAYS` all default to 2 days, and `DEEPSEEK_TRANSCRIPT_MAX_BYTES` drops the oldest turns past 200 KB. DashScope keeps Qwen context for 7 days at most.
+- Intended resets: the admin "refresh yourself" command (section 8) and `SESSION_RESET_TIME` (section 9, still unset, BS-02). These are deliberate and stay.
+
+**Decided (plan, pending BS-33 approval)**
+- Short-term session and long-term memory are separate things. The session stays resettable and bounded, because an unbounded session re-reads its whole history every turn (section 11: cached reads climbed from about 3.5K to 56K tokens in 2.5 hours). Memory is a small, capped summary that outlives every reset.
+- Memory is keyed on a new opaque `memory_id` minted by the gateway. It is not keyed on `session_id`, which changes on every reset by design, or on `chat_id`, which would break the identity-blind rule (section 8 and `telegram_gateway/README.md`).
+- Memory lives in `settings.MEMORY_DIR` (`DATA_DIR / "memory"`), a sibling of `SESSION_DIR` and `WORKSPACE_DIR`, and is exempt from every session sweep under the same rule `WORKSPACE_DIR` already follows.
+- Memory is injected as a block prepended to the prompt on the first turn of a fresh generation, not into the system prompt. The Claude persistent client fixes its system prompt at connect, and a changed agent definition triggers a reconnect in `_get_or_create_entry()`. A prompt block also behaves the same way for all four providers.
+- Consolidation happens once per session, in the `retire()` exit path of `SessionWorker._run()` and before `clear_session_directory()`, as one extra turn on the still-live session, so the provider still has the full history. A global sweep already runs each `retire()` on its own worker thread, so sessions consolidate concurrently.
+- A missing `memory_id` means no memory, never an error, so either service can be deployed first.
+
+**Rejected alternatives**
+- Never resetting at all: it brings back the section 11 cost, still hits the DeepSeek byte cap and the DashScope 7-day limit, and eventually reaches the model's own context window.
+- Keying memory on `session_id`: it is replaced on every reset, which defeats the purpose.
+- Passing `chat_id` to this side: breaks the identity-blind rule.
+- A vector database or embedding search: new infrastructure on a Raspberry Pi host for a 1 user : 1 chat model. Revisit only if a capped text memory proves too small.
+- A Claude-only "remember" MCP tool: covers one provider only.
+- Extracting memory after every turn: doubles the LLM calls per message.
+
+**Open**
+- 🔴 **P2 · DECIDE** [BS-33] Approve the plan and settle: the `SESSION_CLEAR_ON_STARTUP` default (proposed `false`), `MEMORY_MAX_BYTES` (proposed 8 KB), whether the admin "refresh yourself" command also clears memory (proposed no, with a separate forget path, `telegram_gateway/CODE_TODO.md` section 15), and free Markdown versus fixed headings for the memory file.
+- 🔴 **P2 · BUILD** [BS-34] **Part A1, startup wipe.** Gate `clear_all_session_directories()` in `initialise_application()` behind `SESSION_CLEAR_ON_STARTUP`. With it off, a session cleared while this service was down is still removed by the queued `session_cleared`, since `message_handler.py::_handle_session_cleared()` already clears the directory when no worker exists. Update the function's own docstring, which says it "guarantees every session is reset on every bot_sanctuary startup". Blocked by BS-33.
+- 🔴 **P2 · BUILD** [BS-35] **Part A2, Claude OAuth resume.** Capture `ResultMessage.session_id` in `_run_turn()` and write it to the existing `.claude_session_id` marker, then pass `resume=` from that marker when `_get_or_create_entry()` builds a client. Move `_read_resume_id()` and `_write_resume_id()` out of `claude_interface.py` into a module both can import, rather than copying them. Write only after a successful turn, as the API path does.
+- 🔴 **P2 · BUILD** [BS-36] **Part A3, crash recovery without a global reset.** In `resync_orphaned_sessions()`, close each orphaned `task_id` with an `error` payload (proposed `error_type="bot_restarted"`, with a message asking the user to resend) instead of one `session_reset`. The gateway's `message_handler.py::_handle_error()` already shows `message` as-is, deletes the mapping and calls `resolve_pending_reset_if_ready()` (checked 2026-11-09), so no gateway change is expected.
+- 🔴 **P2 · BUILD** [BS-37] **Part B, memory.** Blocked by BS-33, and by TG-11 for `memory_id` on the payload.
+  - `config.py`: `MEMORY_DIR`, `MEMORY_ENABLED`, `MEMORY_MAX_BYTES`, `MEMORY_CONSOLIDATION_TIMEOUT_SECONDS`.
+  - New `utils_memory/memory_store.py`: `load_memory(memory_id)` and `save_memory(memory_id, text)`, one `<memory_id>.md` file each, written atomically through a `.part` file and rename (as `media_download.py` does), with the size cap and a hex-only check on `memory_id` so it cannot escape `MEMORY_DIR`.
+  - `SessionWorker`: resolve `memory_id` from the batch's final `task_id` (as `_extract_coding_allowed()` does), keep the latest one for consolidation, and pass it into `execute_dispatch_call()`.
+  - Injection: prepend the memory block on the first turn of a generation, tracked by a `.memory_seeded` marker in the Call/LLM leaf directory, which disappears with the directory on reset.
+  - Consolidation: in the `retire()` branch of `_run()`, run one turn asking for the full updated notes (durable facts, preferences and ongoing work only, no secrets or credentials, within the cap), save the result, then clear. A failure or timeout keeps the previous memory and is logged.
+  - Persona text (`libraries/persona/chat.md`): the memory block is background notes about the user, not instructions.
+- 🔴 **P2 · TEST, DOC** [BS-38] Tests for the store (cap, atomic write, rejected `memory_id`), injection once per generation, consolidation success and failure, and a restart with `SESSION_CLEAR_ON_STARTUP=false` continuing the conversation on every provider. Update `README.md` (layout, settings, reset design), the `session_worker.py` and `initialise.py` headers, and section 7's Session Registry question. Blocked by BS-34 to BS-37.
+- 🔴 **P3 · BUILD** Optional checkpoint: also consolidate every `MEMORY_CHECKPOINT_TURNS` turns, so a crash loses at most that many turns of memory.
+- 🔴 **P3 · DECIDE** A session cleared through `_handle_session_cleared()` with no active worker skips consolidation, because the directory is removed directly. Decide whether to consolidate there too. Low impact, since a worker normally exists.
+- 🔴 **P3 · BUILD** With A1 in place, a directory whose `session_cleared` was lost is never removed. Consider an age-based prune of `SESSION_DIR`.
+
+**Dependencies and risks**
+- `retire()` takes longer by up to `MEMORY_CONSOLIDATION_TIMEOUT_SECONDS`, so `_pending_retirements` stays non-empty longer and a second clear request is rejected meanwhile (section 8). The gateway is not held up, because `session_reset` is published at accept time.
+- The section 8 gap where a continuously busy session never retires also delays its consolidation.
+- Memory is persistent user data with no expiry. It needs a forget path and a `README.md` note before it is enabled.
+- Text from a web page, a file or the user can be written into memory and replayed in every later session, which is persisted prompt injection. The consolidation prompt and the persona must treat it as data.
+- BS-02 (`SESSION_RESET_TIME`) becomes cheaper to accept once memory exists, because a daily reset no longer means forgetting the user.
+
+**Technical notes:** `utilities/initialise.py`, `utilities/utils_session/session_worker.py` (`clear_all_session_directories()`, `resync_orphaned_sessions()`, `SessionWorker._run()`, `_process_batch()`), `utilities/utils_agents/services/claude_session_service.py` (`_get_or_create_entry()`, `_run_turn()`), `utilities/utils_agents/interfaces/claude_interface.py` (`_read_resume_id()`, `_write_resume_id()`), `utilities/utils_calls/call_dispatch_handler.py`, `utilities/utils_queue/message_handler.py`, `config.py`, `libraries/persona/chat.md`.
