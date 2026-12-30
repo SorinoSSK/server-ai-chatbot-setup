@@ -29,6 +29,7 @@ sequenceDiagram
     participant Log as logging_setup
     participant Init as initialise.py
     participant MQ as RabbitMQ
+    participant Postgres as PostgreSQL
     participant Redis as Redis
     participant ErrorMod as error_handling.py
     participant Draft as image_draft_handler
@@ -46,13 +47,13 @@ sequenceDiagram
     Init->>ErrorMod: load_tier2_alert_state()
     Note over ErrorMod,Redis: see §10.6 - restores Tier 2's armed/disarmed flag so a restart doesn't orphan a pending gateway_recover
     Init->>Draft: close_orphaned_drafts()
-    Note over Draft,Redis: see §4.9 for detail
+    Note over Draft,Postgres: see §4.9 for detail
     Init->>Poll: close_orphaned_polls()
     Note over Poll,Redis: see §7.6 for detail
     Init->>Session: resync_pending_resets()
     Note over Session,Redis: see §8.6 for detail
     Init->>Session: start_pending_reset_ceiling_sweep() (background thread)
-    Init->>Session: start_task_reset() (background thread, clears expired tasks hourly)
+    Init->>Session: start_task_reset() (background thread, clears expired tasks and drafts hourly)
     Init->>Gateway: start poll_updates() (background thread)
     Main->>Main: shutdown_event.wait() (blocks main thread)
 ```
@@ -191,12 +192,12 @@ sequenceDiagram
     participant User
     participant TG as Telegram Bot API
     participant Gateway as _handle_update()
-    participant Redis
+    participant Postgres
     participant DraftTimer as image_draft_handler
 
     User->>TG: sends photo / video / document
     TG-->>Gateway: update (media)
-    alt caption non-blank (checked before any draft lookup)
+    alt caption non-blank (accepted even while a draft is pending)
         alt update is an edited_message
             Gateway->>Gateway: ignored (logged)
         else new message
@@ -204,25 +205,26 @@ sequenceDiagram
             alt getFile fails after retries
                 Gateway->>TG: sendMessage ("had trouble receiving, please resend")
             else getFile succeeds
-                Gateway->>Gateway: _push_task(chat_id, user_id, caption, <type>_url)
-                Note over Gateway,Redis: no draft created; an already-pending draft is left untouched
+                Gateway->>Gateway: _push_task(chat_id, session_id, caption, <type>_url)
+                Note over Gateway,Postgres: no draft created; an already-pending draft is left untouched
             end
         end
     else no caption (or whitespace-only)
-    Gateway->>Redis: get_chat_draft(chat_id)
+    Gateway->>Postgres: get_draft(session_id)
+    Note over Gateway,Postgres: Postgres unreachable - the user is asked to repeat the message, nothing is stored
     alt existing draft already pending
-        Redis-->>Gateway: draft
+        Postgres-->>Gateway: draft
         Gateway->>TG: sendMessage ("still curious about the earlier media")
     else no existing draft
-        Redis-->>Gateway: None
+        Postgres-->>Gateway: None
         Gateway->>TG: POST /getFile (file_id)
         alt getFile fails after retries
             TG-->>Gateway: error / timeout
             Gateway->>TG: sendMessage ("had trouble receiving, please resend")
         else getFile succeeds
             TG-->>Gateway: file_path -> public download URL
-            Gateway->>Redis: create_chat_draft(chat_id, media_type, url, caption, has_caption)
-            Gateway->>DraftTimer: start_draft_timer(chat_id, media_type)
+            Gateway->>Postgres: insert_draft(session_id, media_type, url)
+            Gateway->>DraftTimer: start_draft_timer(chat_id, session_id, media_type)
         end
     end
     end
@@ -235,22 +237,18 @@ sequenceDiagram
     participant User
     participant TG as Telegram Bot API
     participant Gateway as _handle_update()
-    participant Redis
+    participant Postgres
     participant DraftTimer as image_draft_handler
     participant Push as _push_task()
 
     User->>TG: sends text (instruction)
     TG-->>Gateway: update (text)
-    Gateway->>Redis: get_chat_draft(chat_id)
-    Redis-->>Gateway: draft {media_type, media_url, text, has_caption}
+    Gateway->>Postgres: get_draft(session_id)
+    Postgres-->>Gateway: draft (media_type, media_url)
+    Gateway->>Postgres: delete_draft(session_id)
+    Note over Gateway,Postgres: Postgres unreachable for either call - the user is asked to repeat the message, the draft and its timer are kept
     Gateway->>DraftTimer: stop_draft_timer(chat_id)
-    Gateway->>Redis: delete_chat_draft(chat_id)
-    alt draft had a caption
-        Gateway->>Gateway: final_text = caption + " " + new text
-    else no caption
-        Gateway->>Gateway: final_text = new text
-    end
-    Gateway->>Push: _push_task(chat_id, user_id, final_text, <media_field>=media_url)
+    Gateway->>Push: _push_task(chat_id, session_id, text, <media_field>=media_url)
     Note over Push: continues exactly as §3 (task mapping -> session -> queue push -> typing)
 ```
 
@@ -263,7 +261,7 @@ sequenceDiagram
     participant User
     participant Button as button_prompt_handler
     participant Gateway as gateway_inbound
-    participant Redis
+    participant Postgres
 
     loop each cycle (DRAFT_CYCLE_SECONDS, up to DRAFT_CLOSE_SECONDS total)
         DraftLoop->>DraftLoop: silent wait
@@ -291,9 +289,10 @@ sequenceDiagram
         else wait elapsed uninterrupted, pressed at least once this cycle (non-final only)
             DraftLoop->>DraftLoop: "extended" - proceed to next scheduled cycle
         else wait elapsed uninterrupted, never pressed this cycle (or this was the final cycle)
+            DraftLoop->>DraftLoop: stop timer
             DraftLoop->>TG: sendMessage ("doing other work for now" close message)
-            DraftLoop->>Redis: delete_chat_draft(chat_id)
-            DraftLoop->>DraftLoop: stop timer, exit loop
+            DraftLoop->>Postgres: delete_draft(session_id)
+            DraftLoop->>DraftLoop: exit loop
         end
     end
 ```
@@ -304,16 +303,14 @@ sequenceDiagram
 sequenceDiagram
     participant Init as initialise_application()
     participant DraftMod as image_draft_handler
-    participant Redis
+    participant Postgres
     participant TG as Telegram Bot API
 
     Init->>DraftMod: close_orphaned_drafts()
-    DraftMod->>Redis: get_all_chat_draft_ids()
-    Redis-->>DraftMod: [chat_id, ...]
-    loop each chat_id
-        DraftMod->>Redis: get_chat_draft(chat_id)
-        Redis-->>DraftMod: draft
-        DraftMod->>Redis: delete_chat_draft(chat_id)
+    DraftMod->>Postgres: get_all_drafts()
+    Postgres-->>DraftMod: [draft, ...] (expired ones left out)
+    loop each draft
+        DraftMod->>Postgres: delete_draft(session_id)
         DraftMod->>TG: sendMessage (standard close message)
     end
 ```
@@ -325,18 +322,17 @@ sequenceDiagram
     participant User
     participant TG as Telegram Bot API
     participant Gateway as _handle_update()
-    participant Redis
+    participant Postgres
 
     User->>TG: sends album item (shared media_group_id)
     TG-->>Gateway: update (media, media_group_id set)
+    Gateway->>Postgres: get_draft(session_id)
+    Postgres-->>Gateway: draft or None
     Gateway->>Gateway: _should_reply_to_album(media_group_id)
     alt first item seen for this media_group_id
-        Gateway->>Redis: get_chat_draft(chat_id)
         alt existing draft pending
-            Redis-->>Gateway: draft
             Gateway->>TG: sendMessage ("still curious about the earlier media")
         else no existing draft
-            Redis-->>Gateway: None
             Gateway->>TG: sendMessage ("send them one at a time, please")
         end
     else already replied for this media_group_id
@@ -761,7 +757,7 @@ sequenceDiagram
             Postgres-->>Session: session_id
             alt session_id existed
                 Session->>MQ: push {type: session_cleared, session_id}
-                Session->>Postgres: delete_session(chat_id, user_id) (with its tasks and waiting mark)
+                Session->>Postgres: delete_session(chat_id, user_id) (with its tasks, draft and waiting mark)
                 Session->>TG: sendMessage (reset notice)
             else no session existed (§8.7)
                 Session->>Session: no-op (nothing to clear/ack/notify)

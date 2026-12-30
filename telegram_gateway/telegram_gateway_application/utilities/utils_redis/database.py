@@ -5,7 +5,7 @@
 # Created On  : 2026-08-29
 #
 # Features    :
-#   - Manages a shared Redis connection used for session/task/draft/poll state storage.
+#   - Manages a shared Redis connection used for poll and alert state storage.
 #
 # Notes       :
 #   - Always use the helper functions in this file to read/write Redis state.
@@ -295,7 +295,7 @@ def _redis_ping() -> bool:
     Notes:
         - Used as a cheap up-front connectivity check by the handful of functions whose actual Redis command isn't covered by any of _redis_write()/_redis_read()/_redis_delete()/_redis_sadd()/_redis_smembers() (SCAN-based sweeps, SCARD) - see each caller's own Notes.
         - Does not retry the caller's own command - only confirms connectivity first. The caller's command still runs once, unretried, immediately after a successful ping.
-        - Deliberately returns a plain bool, not the exception it caught - the underlying exception is already logged here (logger.exception() below) before returning False. Each caller treats a False result exactly like any other failure it already handles - falling back to that same function's own pre-existing fallback value, not a new/distinct return - see get_all_chat_draft_ids()/get_all_poll_ids()/delete_poll_mapping()'s own Notes.
+        - Deliberately returns a plain bool, not the exception it caught - the underlying exception is already logged here (logger.exception() below) before returning False. Each caller treats a False result exactly like any other failure it already handles - falling back to that same function's own pre-existing fallback value, not a new/distinct return - see get_all_poll_ids()/delete_poll_mapping()'s own Notes.
     """
     for attempt in range(1, settings.REDIS_TASK_MAX_ATTEMPTS + 1):
         try:
@@ -332,118 +332,6 @@ def _get_chat_lock(chat_id: int) -> threading.Lock:
             lock = threading.Lock()
             _chat_locks[chat_id] = lock
         return lock
-
-def get_chat_draft(chat_id: int) -> dict | None:
-    """
-    Retrieves the pending draft (media awaiting an instruction) stored for a chat_id.
-
-    Args:
-        chat_id (int)
-
-    Returns:
-        dict | None:
-            {"media_type", "media_url", "text", "has_caption"} if found and valid; otherwise None.
-
-    Notes:
-        - A connection-level read failure is retried inside _redis_read() itself.
-    """
-    value = _redis_read(f"draft:{chat_id}")
-
-    if value is None:
-        return None
-    else:
-        try:
-            return json.loads(value)
-        except (json.JSONDecodeError, TypeError):
-            logger.error(f"Stored draft for chat_id={chat_id} is not valid JSON: {value}")
-            return None
-
-def delete_chat_draft(chat_id: int) -> bool:
-    """
-    Deletes the pending draft stored for a chat_id.
-
-    Args:
-        chat_id (int)
-
-    Returns:
-        bool:
-            True if the draft was deleted; otherwise False.
-    """
-    return _redis_delete(f"draft:{chat_id}")
-
-def get_all_chat_draft_ids() -> list[int]:
-    """
-    Retrieves the chat_id of every currently pending draft in Redis.
-
-    Args:
-        None
-
-    Returns:
-        list[int]:
-            chat_ids with a draft:<chat_id> key present; empty list on failure (including a failed ping - see Notes).
-
-    Notes:
-        - Used on startup to sweep up drafts whose in-memory keep-alive timer did not survive an application restart (see utils_telegram/utilities/image_draft_handler.py).
-        - Confirms connectivity via _redis_ping() first (SCAN has no dedicated retrying primitive of its own). A failed ping is treated exactly like any other failure here - same empty-list fallback, just skipping the SCAN itself rather than attempting and failing it.
-        - Uses SCAN (not KEYS) so it doesn't block Redis on a large keyspace.
-    """
-    if not _redis_ping():
-        logger.error("Failed to sweep Redis for pending drafts - ping failed.")
-        return []
-    else:
-        try:
-            client = _get_redis_client()
-            chat_ids = []
-            for key in client.scan_iter(match="draft:*"):
-                try:
-                    chat_ids.append(int(key.split(":", 1)[1]))
-                except (IndexError, ValueError):
-                    logger.error(f"Skipped malformed draft key while sweeping Redis: {key}")
-
-            return chat_ids
-        except Exception:
-            logger.exception("Failed to sweep Redis for pending drafts.")
-            return []
-
-def create_chat_draft(chat_id: int, media_type: str, media_url: str, text: str, has_caption: bool) -> bool:
-    """
-    Stores a pending draft (media awaiting an instruction) for a chat_id.
-
-    Args:
-        chat_id (int)
-
-        media_type (str):
-            "image" | "video" | "file".
-
-        media_url (str)
-
-        text (str):
-            The caption, if any; otherwise "".
-
-        has_caption (bool)
-
-    Returns:
-        bool:
-            True if stored successfully; otherwise False.
-
-    Notes:
-        - Stored as draft:<chat_id> -> json {media_type, media_url, text, has_caption}.
-        - Writes with nx=True; only one pending draft allowed per chat_id at a time.
-        - TTL is a Redis-side backstop slightly beyond the draft timer's hard close (see utils_telegram/utilities/image_draft_handler.py), in case the in-memory timer is lost.
-    """
-    value = json.dumps({
-        "media_type": media_type,
-        "media_url": media_url,
-        "text": text or "",
-        "has_caption": has_caption
-    })
-    created = _redis_write(f"draft:{chat_id}", value, ttl_seconds=settings.DRAFT_MAPPING_TTL_SECONDS, nx=True)
-    if created:
-        logger.info(f"Created {media_type} draft for chat_id={chat_id}.")
-    else:
-        logger.warning(f"Did not create {media_type} draft for chat_id={chat_id} - a draft may already be pending, or the write failed.")
-
-    return created
 
 def create_poll_mapping(poll_id: str, chat_id: int, task_id: str, session_id: str, message_id: int) -> bool:
     """

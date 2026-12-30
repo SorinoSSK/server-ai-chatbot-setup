@@ -8,10 +8,10 @@
 #   - Runs a per-chat_id background loop keeping a pending draft alive through a fixed schedule of repeating "keep-alive" cycles (DRAFT_CLOSE_SECONDS worth, in DRAFT_CYCLE_SECONDS segments).
 #     Each cycle shows "typing...", then sends a notice partway through asking the user to press a button if they need more time; the rest of the cycle then waits silently (no further typing indicator) for the cycle to end - closing the draft unless the button was pressed at some point during the cycle, in which case it moves on to the next scheduled cycle instead.
 #   - Pressing the button sends an acknowledgement and preserves the current cycle's remaining wait rather than cutting it short - the cycle still only advances (or closes) once its full duration has genuinely elapsed; the final cycle's notice has no button instead, since it's the last one - it always closes at its own end, regardless of response.
-#   - close_orphaned_drafts() sweeps Redis on startup for drafts left behind by a keep-alive loop that did not survive the previous run (e.g. an app restart), closing each one out immediately rather than leaving it silently pending.
+#   - close_orphaned_drafts() sweeps PostgreSQL on startup for drafts left behind by a keep-alive loop that did not survive the previous run (e.g. an app restart), closing each one out immediately rather than leaving it silently pending.
 #
 # Notes       :
-#   - In-memory only - not persisted. Redis-side draft record has its own TTL as backstop.
+#   - In-memory only - not persisted. The draft in PostgreSQL has its own expiry as backstop.
 #   - _lock guards both _active_drafts membership and each control dict's own "action"/"event" field mutations - _stop_draft_loop()/continue_draft_timer() (called from whichever thread handles an incoming Telegram update) and _consume_continue() (called from the per-chat _draft_loop() background thread) all mutate the same shared control fields, so all three hold _lock across those mutations.
 #   - Per cycle (length DRAFT_CYCLE_SECONDS), one "typing..." window, DRAFT_TYPING_LEAD_SECONDS long, immediately precedes the cycle's one message:
 #       - the notice, at DRAFT_CYCLE_SECONDS-DRAFT_CYCLE_NOTICE_LEAD_SECONDS into the cycle.
@@ -26,16 +26,13 @@ import time
 import random
 import logging
 import threading
+from psycopg2 import OperationalError
 
 from ....config import settings
 from ..gateway_outbound import send_message
 from .typing_indicator import start_typing, stop_typing
 from .button_prompt_handler import register_bot_button, send_message_with_buttons
-from ...utils_redis.database import (
-    delete_chat_draft,
-    get_chat_draft,
-    get_all_chat_draft_ids
-)
+from ...utils_postgres.user_draft import delete_draft, get_all_drafts
 
 # =============================================================================
 # G L O B A L   V A R I A B L E
@@ -280,12 +277,15 @@ def _wait_full_duration(chat_id: int, control: dict, timeout: float, is_final_cy
             logger.warning(f"Draft keep-alive for chat_id={chat_id} woke with unrecognised control state (action={control['action']!r}, is_final_cycle={is_final_cycle}). Treating as stop, defensively.")
             return "stop"
 
-def _draft_loop(chat_id: int, media_type: str, control: dict) -> None:
+def _draft_loop(chat_id: int, session_id: str, media_type: str, control: dict) -> None:
     """
     Background loop keeping a pending draft alive through repeating keep-alive cycles, until stopped, expired, or the hard cap is reached.
 
     Args:
         chat_id (int)
+
+        session_id (str):
+            Session the draft belongs to.
 
         media_type (str):
             "image" | "video" | "file" - used to word the final close message.
@@ -301,6 +301,7 @@ def _draft_loop(chat_id: int, media_type: str, control: dict) -> None:
         - A continue press during a non-final cycle is what allows the draft to reach its next scheduled cycle - an unanswered (never extended) non-final cycle closes the draft, same as an unanswered final cycle does.
         - A continue button press at any point up to the cycle's end sends an acknowledgement immediately, but does not shorten the cycle it was pressed in - that cycle's own remaining wait still plays out in full (see _wait_full_duration()) before the loop advances.
         - Uses control["event"].wait() throughout so an early stop cancels immediately.
+        - If the draft cannot be deleted at the end, it is logged and the draft stays until it expires.
     """
     event = control["event"]
     total_cycles = max(1, settings.DRAFT_CLOSE_SECONDS // settings.DRAFT_CYCLE_SECONDS)
@@ -347,14 +348,20 @@ def _draft_loop(chat_id: int, media_type: str, control: dict) -> None:
     logger.info(f"Draft for chat_id={chat_id} reached its hard close. Clearing.")
     _stop_draft_loop(chat_id)
     _send_close_message(chat_id, media_type)
-    delete_chat_draft(chat_id)
+    try:
+        delete_draft(session_id)
+    except OperationalError:
+        logger.exception(f"Failed to delete the closed draft of chat_id={chat_id}. It stays until it expires.")
 
-def start_draft_timer(chat_id: int, media_type: str) -> None:
+def start_draft_timer(chat_id: int, session_id: str, media_type: str) -> None:
     """
     Starts the draft keep-alive timer for a chat, if one is not already running.
 
     Args:
         chat_id (int)
+
+        session_id (str):
+            Session the draft belongs to.
 
         media_type (str):
             "image" | "video" | "file" - used to word the final close message.
@@ -374,7 +381,7 @@ def start_draft_timer(chat_id: int, media_type: str) -> None:
 
     threading.Thread(
         target=_draft_loop,
-        args=(chat_id, media_type, control),
+        args=(chat_id, session_id, media_type, control),
         daemon=True
     ).start()
     logger.info(f"Started draft keep-alive timer for chat_id={chat_id} (media_type={media_type}).")
@@ -394,7 +401,7 @@ def stop_draft_timer(chat_id: int) -> None:
 
 def close_orphaned_drafts() -> None:
     """
-    Closes out any draft left in Redis with no matching in-memory keep-alive timer.
+    Closes out any draft left in PostgreSQL with no matching in-memory keep-alive timer.
 
     Args:
         None
@@ -402,22 +409,18 @@ def close_orphaned_drafts() -> None:
     Returns:
         None
 
+    Raises:
+        OperationalError:
+            If PostgreSQL cannot be reached.
+
     Notes:
         - Intended to be called once on startup, before polling begins.
-          A draft's keep-alive loop is in-memory only (see module Notes above), so it does not survive an application restart - without this sweep, such a draft would sit silently until its Redis TTL lapses, with no notice or close message ever sent.
+          A draft's keep-alive loop is in-memory only (see module Notes above), so it does not survive an application restart - without this sweep, such a draft would sit silently until it expires, with no notice or close message ever sent.
         - Since the loop's progress (cycle index, extensions used) isn't persisted, an orphaned draft is closed out immediately rather than resumed part-way through a cycle.
     """
-    chat_ids = get_all_chat_draft_ids()
-    if not chat_ids:
-        return
-    else:
-        for chat_id in chat_ids:
-            draft = get_chat_draft(chat_id)
-            if draft is None:
-                continue
-            else:
-                delete_chat_draft(chat_id)
-                _send_close_message(chat_id, draft["media_type"])
-                logger.info(f"Closed orphaned {draft['media_type']} draft for chat_id={chat_id} left behind by a previous run.")
+    for draft in get_all_drafts():
+        if delete_draft(draft.session_id):
+            _send_close_message(draft.chat_id, draft.media_type)
+            logger.info(f"Closed orphaned {draft.media_type} draft for chat_id={draft.chat_id} left behind by a previous run.")
 
 # =============================================================================

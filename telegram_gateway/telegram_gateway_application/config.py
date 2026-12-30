@@ -34,6 +34,29 @@ class ChatUser:
     chat_id: int
     user_id: int
 
+@dataclass(frozen=True)
+class Draft:
+    """
+    Media waiting for an instruction.
+
+    Attributes:
+        session_id (str):
+            Session the draft belongs to.
+
+        chat_id (int):
+            Telegram chat the media was sent in.
+
+        media_type (str):
+            "image" | "video" | "file".
+
+        media_url (str):
+            Link to the media.
+    """
+    session_id: str
+    chat_id: int
+    media_type: str
+    media_url: str
+
 class Settings:
     """
     Loads and holds every environment-driven setting the application depends on.
@@ -117,7 +140,7 @@ class Settings:
         DEFAULT_DRAFT_CYCLE_SECONDS                             = 300    # length of one keep-alive cycle (5 min)
         DEFAULT_DRAFT_CYCLE_NOTICE_LEAD_SECONDS                 = 180    # notice sent this long before each cycle ends (3 min - i.e. 2 min into a 5 min cycle)
         DEFAULT_DRAFT_TYPING_LEAD_SECONDS                       = 60     # "typing..." runs for the 1 min immediately before each cycle's notice/close
-        DEFAULT_DRAFT_MAPPING_TTL_SECONDS                       = 3600   # Redis-side backstop, slightly beyond the hard cap
+        DEFAULT_DRAFT_MAPPING_TTL_SECONDS                       = 3600   # how long a draft is kept in PostgreSQL, slightly beyond the hard cap
         DEFAULT_MEDIA_GROUP_DEDUPE_SECONDS                      = 86400  # window for deduping repeated album-item replies sharing one media_group_id (24h - covers items delayed by a client-side reconnect, not just burst arrival)
         self.DRAFT_CLOSE_SECONDS                                = get_env_int("DRAFT_CLOSE_SECONDS", DEFAULT_DRAFT_CLOSE_SECONDS)
         self.DRAFT_CYCLE_SECONDS                                = get_env_int("DRAFT_CYCLE_SECONDS", DEFAULT_DRAFT_CYCLE_SECONDS)
@@ -175,8 +198,8 @@ class Settings:
         self.PENDING_RESET_MAX_WAIT_SECONDS                     = get_env_int("PENDING_RESET_MAX_WAIT_SECONDS", DEFAULT_PENDING_RESET_MAX_WAIT_SECONDS)
         self.PENDING_RESET_SWEEP_INTERVAL_SECONDS               = get_env_int("PENDING_RESET_SWEEP_INTERVAL_SECONDS", DEFAULT_PENDING_RESET_SWEEP_INTERVAL_SECONDS)
 
-        # Expired task clean-up
-        DEFAULT_TASK_RESET_INTERVAL_SECONDS                     = 3600   # how often expired tasks are cleared (1h)
+        # Expired task and draft clean-up
+        DEFAULT_TASK_RESET_INTERVAL_SECONDS                     = 3600   # how often expired tasks and drafts are cleared (1h)
         self.TASK_RESET_INTERVAL_SECONDS                        = get_env_int("TASK_RESET_INTERVAL_SECONDS", DEFAULT_TASK_RESET_INTERVAL_SECONDS)
 
         # Event types Telegram is asked to deliver - restricts what getUpdates returns server-side (does not filter by chat).

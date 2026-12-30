@@ -419,6 +419,14 @@ def initialise_database() -> None:
                     expires_at TIMESTAMPTZ NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS gateway_drafts (
+                    session_id UUID PRIMARY KEY REFERENCES gateway_sessions (session_id) ON DELETE CASCADE,
+                    media_type TEXT NOT NULL CHECK (media_type IN ('image', 'video', 'file')),
+                    media_url TEXT NOT NULL,
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                    expires_at TIMESTAMPTZ NOT NULL
+                );
+
                 -- There should only be one row in this table at any point in time.
                 CREATE TABLE IF NOT EXISTS gateway_persistent (
                     session_reset_trigger TIMESTAMPTZ

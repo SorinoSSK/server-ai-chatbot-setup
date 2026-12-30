@@ -154,7 +154,7 @@ def _apply_session_reset(chat_id: int, user_id: int) -> None:
         None
 
     Notes:
-        - Deleting the session also deletes its tasks and its waiting mark, so a crash before that repeats the reset instead of losing it.
+        - Deleting the session also deletes its tasks, its draft and its waiting mark, so a crash before that repeats the reset instead of losing it.
         - The orchestrator is told before the session is deleted, so a connection lost during the delete cannot lose the session_id. It may be told twice.
         - The orchestrator ack and chat notice only fire if there was actually a session to clear.
         - The single function every reset path (immediate, deferred/resolved, crash recovery, force-applied) ultimately calls to take effect.

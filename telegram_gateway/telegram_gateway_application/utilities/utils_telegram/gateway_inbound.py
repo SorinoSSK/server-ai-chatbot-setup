@@ -13,10 +13,9 @@
 #   - Uses Telegram's getUpdates long polling method, not webhooks.
 #   - Updates missing a chat_id/user_id, or from a chat not in TELEGRAM_ALLOWED_CHAT_IDS, are skipped (unauthorised chats get one reply - see utils_gatekeeper/gatekeeper.py).
 #   - poll_answer updates carry no chat_id of their own and are routed separately - see _handle_poll_answer() - correlating instead via the poll's own Redis mapping (see utils_telegram/utilities/poll_response_handler.py).
-#   - Captionless media is staged as a Redis-backed draft (see utils_redis/database.py) until a text update finalises it, or it times out - see utilities/image_draft_handler.py.
+#   - Captionless media is staged as a draft in PostgreSQL (see utils_postgres/user_draft.py) until a text update finalises it, or it times out - see utilities/image_draft_handler.py.
 #   - Captioned media (caption non-blank after strip) never creates a draft and is checked before the pending-draft check, so it is pushed as its own task even while a draft is pending (the draft stays pending). An edited_message carrying a caption is ignored.
-#   - Drafts created before captioned media stopped being staged may still hold a caption - the finalisation branch that joins it with the follow-up text is kept for them only, and is otherwise unreachable.
-#   - Only one pending draft per chat_id at a time.
+#   - Only one pending draft per session at a time.
 #   - Album items (media_group_id) are never staged as a draft - the user is asked to resend one at a time; the reply is deduped per media_group_id.
 #   - Accepted updates get a task_id via insert_task() before being queued - chat_id/user_id live only in PostgreSQL, with the task's session.
 #   - offset only advances once an update is fully handled - a failed update is retried up to TELEGRAM_UPDATE_MAX_ATTEMPTS times, halting its batch meanwhile.
@@ -37,12 +36,8 @@ from ..utilities import ShutdownSignal
 from ..utils_gatekeeper.gatekeeper import track_unauthorised_access
 from ..utils_postgres.user_session import insert_session, get_chat_by_session
 from ..utils_postgres.user_task import insert_task, delete_task
+from ..utils_postgres.user_draft import insert_draft, get_draft, delete_draft
 from ..utils_queue.queue import queue_push_task
-from ..utils_redis.database import (
-    get_chat_draft,
-    create_chat_draft,
-    delete_chat_draft
-)
 from ..utils_session.session_reset_handler import push_session_clear_request
 from .gateway_outbound import send_message, log_sanitised_exception
 from .utilities.typing_indicator import start_typing
@@ -275,6 +270,22 @@ def _send_still_curious(chat_id: int, media_type: str) -> None:
         chat_id,
         f"{settings.TELEGRAM_BOT_NAME} is still curious about the {media_type} you sent earlier - "
         f"is there anything you'd like {settings.TELEGRAM_BOT_NAME} to do with it?"
+    )
+
+def _ask_to_repeat(chat_id: int) -> None:
+    """
+    Asks the user to repeat a message that could not be handled.
+
+    Args:
+        chat_id (int)
+
+    Returns:
+        None
+    """
+    send_message(
+        chat_id,
+        f"Sorry, {settings.TELEGRAM_BOT_NAME} missed what you just said. "
+        f"Could you repeat that, please?"
     )
 
 def _is_reset_command(text: str) -> bool:
@@ -546,6 +557,7 @@ def _handle_update(chat_id: int, user_id: int, update: dict) -> None:
     Notes:
         - See module Notes above for the overall draft flow.
         - Resolves the user's session first - without a valid one, the user is told and the update is dropped.
+        - If PostgreSQL cannot be reached for the draft, the user is asked to repeat the message and nothing is sent.
         - Prunes _recent_media_groups on every update, not just album items.
         - callback_query updates are validated via validate_bot_callback() here, rather than falling through to the text branch (which would otherwise read them as empty-text).
         - Any purpose not otherwise handled above is pushed back onto the outbound queue as a button_press, against the same task_id the buttoned message was originally published on - mirrors utils_telegram/utilities/poll_response_handler.py::_push_poll_answer()'s existing task_id-reuse pattern for polls.
@@ -554,11 +566,7 @@ def _handle_update(chat_id: int, user_id: int, update: dict) -> None:
     session_id = _resolve_session_id(chat_id, user_id)
     if session_id is None:
         logger.error(f"Failed to resolve session_id for chat_id={chat_id}. Update dropped.")
-        send_message(
-            chat_id,
-            f"Sorry, {settings.TELEGRAM_BOT_NAME} missed what you just said. "
-            f"Could you repeat that, please?"
-        )
+        _ask_to_repeat(chat_id)
         return
     else:
         _prune_recent_media_groups()
@@ -578,12 +586,18 @@ def _handle_update(chat_id: int, user_id: int, update: dict) -> None:
             message = update.get("message") or update.get("edited_message") or {}
             media = _extract_media(message)
 
+            try:
+                existing_draft = get_draft(session_id)
+            except OperationalError:
+                log_sanitised_exception(f"Failed to look up the draft of chat_id={chat_id}. Message dropped.")
+                _ask_to_repeat(chat_id)
+                return
+
             if media and media["media_group_id"]:
                 if _should_reply_to_album(media["media_group_id"]):
-                    existing_draft = get_chat_draft(chat_id)
                     logger.info(f"Prompted chat_id={chat_id} to resend album (media_group_id={media['media_group_id']}) items individually.")
                     if existing_draft:
-                        _send_still_curious(chat_id, existing_draft["media_type"])
+                        _send_still_curious(chat_id, existing_draft.media_type)
                     else:
                         send_message(
                             chat_id,
@@ -608,10 +622,9 @@ def _handle_update(chat_id: int, user_id: int, update: dict) -> None:
                         _push_task(chat_id, session_id, media["caption"].strip(), **{_MEDIA_FIELD_NAMES[media["media_type"]]: media_url})
                     return
             elif media:
-                existing_draft = get_chat_draft(chat_id)
                 if existing_draft:
-                    logger.info(f"New {media['media_type']} for chat_id={chat_id} ignored - {existing_draft['media_type']} draft already pending.")
-                    _send_still_curious(chat_id, existing_draft["media_type"])
+                    logger.info(f"New {media['media_type']} for chat_id={chat_id} ignored - {existing_draft.media_type} draft already pending.")
+                    _send_still_curious(chat_id, existing_draft.media_type)
                     return
                 else:
                     media_url = _resolve_file_url(media["file_id"])
@@ -623,27 +636,28 @@ def _handle_update(chat_id: int, user_id: int, update: dict) -> None:
                         )
                         return
                     else:
-                        caption = (media["caption"] or "").strip()
-                        if create_chat_draft(chat_id, media["media_type"], media_url, caption, bool(caption)):
-                            start_draft_timer(chat_id, media["media_type"])
-                        else:
-                            logger.error(f"Failed to create draft for chat_id={chat_id}. Message dropped.")
+                        try:
+                            if insert_draft(session_id, media["media_type"], media_url):
+                                start_draft_timer(chat_id, session_id, media["media_type"])
+                            else:
+                                logger.error(f"Another draft is already pending for chat_id={chat_id}. Message dropped.")
+                        except (OperationalError, ForeignKeyViolation):
+                            log_sanitised_exception(f"Failed to create draft for chat_id={chat_id}. Message dropped.")
+                            _ask_to_repeat(chat_id)
                         return
             else:
                 text = message.get("text") or ""
-                existing_draft = get_chat_draft(chat_id)
                 if existing_draft:
+                    try:
+                        delete_draft(session_id)
+                    except OperationalError:
+                        log_sanitised_exception(f"Failed to delete the draft of chat_id={chat_id}. Message dropped.")
+                        _ask_to_repeat(chat_id)
+                        return
+
                     stop_draft_timer(chat_id)
-                    delete_chat_draft(chat_id)
-                    logger.info(f"Finalising {existing_draft['media_type']} draft for chat_id={chat_id} into a task.")
-
-                    if existing_draft["has_caption"] and existing_draft["text"]:
-                        final_text = f"{existing_draft['text']} {text}".strip()
-                    else:
-                        final_text = text
-
-                    field_name = _MEDIA_FIELD_NAMES[existing_draft["media_type"]]
-                    _push_task(chat_id, session_id, final_text, **{field_name: existing_draft["media_url"]})
+                    logger.info(f"Finalising {existing_draft.media_type} draft for chat_id={chat_id} into a task.")
+                    _push_task(chat_id, session_id, text, **{_MEDIA_FIELD_NAMES[existing_draft.media_type]: existing_draft.media_url})
                 elif chat_id in settings.SESSION_RESET_ALLOWED_CHAT_IDS and _is_reset_command(text):
                     _handle_reset_command(chat_id, session_id)
                 else:

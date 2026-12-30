@@ -1,15 +1,15 @@
 # =============================================================================
 # File        : task_reset_handler.py
-# Description : Clears expired tasks from PostgreSQL on a schedule.
+# Description : Clears expired tasks and drafts from PostgreSQL on a schedule.
 # Author      : SorinoSSK
 # Created On  : 2026-12-30
 #
 # Features    :
-#   - Background loop clearing every expired task, once per TASK_RESET_INTERVAL_SECONDS.
+#   - Background loop clearing every expired task and draft, once per TASK_RESET_INTERVAL_SECONDS.
 #
 # Notes       :
-#   - Only expired tasks are cleared, open tasks and sessions are left untouched.
-#   - Expired tasks are already ignored by every lookup, so this only keeps the table small.
+#   - Only expired tasks and drafts are cleared, open ones and sessions are left untouched.
+#   - Expired tasks and drafts are already ignored by every lookup, so this only keeps the tables small.
 #
 # =============================================================================
 # I M P O R T   H E A D E R
@@ -19,6 +19,7 @@ import threading
 
 from ...config import settings
 from ..utils_postgres.user_task import clear_expired_task
+from ..utils_postgres.user_draft import clear_expired_draft
 
 # =============================================================================
 # G L O B A L   V A R I A B L E
@@ -33,7 +34,7 @@ _task_reset_thread: threading.Thread | None = None
 
 def _task_reset_loop() -> None:
     """
-    Background loop clearing expired tasks every TASK_RESET_INTERVAL_SECONDS, until stop_task_reset() is called.
+    Background loop clearing expired tasks and drafts every TASK_RESET_INTERVAL_SECONDS, until stop_task_reset() is called.
 
     Args:
         None
@@ -43,6 +44,7 @@ def _task_reset_loop() -> None:
 
     Notes:
         - A failed run is logged and tried again at the next interval.
+        - Tasks and drafts are cleared separately, so a failure in one does not skip the other.
     """
     while not _task_reset_stop_event.wait(settings.TASK_RESET_INTERVAL_SECONDS):
         try:
@@ -51,9 +53,15 @@ def _task_reset_loop() -> None:
         except Exception:
             logger.exception(f"Failed to clear expired tasks. Trying again in {settings.TASK_RESET_INTERVAL_SECONDS}s.")
 
+        try:
+            cleared = clear_expired_draft()
+            logger.info(f"Cleared {cleared} expired draft(s).")
+        except Exception:
+            logger.exception(f"Failed to clear expired drafts. Trying again in {settings.TASK_RESET_INTERVAL_SECONDS}s.")
+
 def start_task_reset() -> None:
     """
-    Starts the background loop clearing expired tasks, if one is not already running.
+    Starts the background loop clearing expired tasks and drafts, if one is not already running.
 
     Args:
         None
@@ -72,11 +80,11 @@ def start_task_reset() -> None:
         _task_reset_stop_event.clear()
         _task_reset_thread = threading.Thread(target=_task_reset_loop, daemon=True)
         _task_reset_thread.start()
-        logger.info(f"Started clearing expired tasks (every {settings.TASK_RESET_INTERVAL_SECONDS}s).")
+        logger.info(f"Started clearing expired tasks and drafts (every {settings.TASK_RESET_INTERVAL_SECONDS}s).")
 
 def stop_task_reset() -> None:
     """
-    Stops the background loop clearing expired tasks.
+    Stops the background loop clearing expired tasks and drafts.
 
     Args:
         None

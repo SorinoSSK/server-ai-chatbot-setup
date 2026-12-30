@@ -41,9 +41,9 @@ Condensed on 2026-12-28 from a longer record. Obsolete items were removed, and d
 | TG-07 | P2 | DECIDE | What the `billing_exhausted` button does | 13 |
 | TG-09 | P2 | DECIDE, BUILD | A separate whitelist for `coding_allowed` | 3 |
 | TG-10 | P2 | BUILD, DOC | The `billing_exhausted` message and button (blocked by TG-07) | 13 |
-| TG-14 | P2 | BUILD | Create the 6 gateway tables at startup (2 of 6 done) | 15 |
+| TG-14 | P2 | BUILD | Create the 6 gateway tables at startup (sessions, tasks, drafts and persistent done; polls and alert state remain) | 15 |
 | TG-12 | P2 | BUILD | Write the 9 gateway key behaviours on Postgres and stop using Redis (blocked by TG-14, switch-over also by `bot_sanctuary` BS-47) | 15 |
-| TG-15 | P2 | BUILD | Clean-up thread for expired rows (tasks done; drafts and polls blocked by TG-14) | 15 |
+| TG-15 | P2 | BUILD | Clean-up thread for expired rows (tasks and drafts done; polls blocked by TG-14) | 15 |
 | TG-11 | P2 | BUILD | A permanent `workspace_id` per chat (blocked by TG-12 and `bot_sanctuary` BS-33) | 15 |
 | TG-20 | P2 | BUILD | Retry a publish when RabbitMQ's host name cannot be found | 16 |
 
@@ -131,6 +131,7 @@ P3 items are listed only in their own sections.
 
 **Still open**
 - 🔴 **P2 · BUILD** [TG-02] Let each press add 5 minutes to the current wait (5, 10, 15 and so on, up to 55). Today only the first press in a cycle counts. You asked for no new helper functions. Update the comments and `README.md` afterwards.
+- 🔴 **P3 · BUILD** Ignore a press on an earlier draft's button. An unused button stays valid for one hour. If it is pressed during the first 2 minutes of a new draft's cycle, `_draft_loop()` ends without closing the draft, because any signal ends those waits. The user gets no notice or closing message, and later drafts get no timer until a text message or a reset clears the entry. Found on 2026-12-30 while drafts were moved to Postgres, and it was there before. A test confirmed it.
 
 ---
 
@@ -311,7 +312,7 @@ P3 items are listed only in their own sections.
 
 **Still open**
 - 🔴 **P1 · TEST** [TG-01] Not yet run. Test captioned and captionless media, a caption of only spaces, an edited caption, and captioned media sent while a draft is waiting.
-- 🔴 **P3 · BUILD** Remove the old caption handling from the draft code.
+- 🟢 **P3 · BUILD** Remove the old caption handling from the draft code. Done on 2026-12-30, when drafts moved to Postgres.
 
 ---
 
@@ -383,10 +384,11 @@ Steps 1, 2 and 3 are the gateway's and are listed below. Steps 1, 4 and 5 are `b
   - 🟢 2.2.2 No retry flag. It was a column at first and was removed on 2026-12-30 (step 3.3).
   - 🟢 2.2.3 Expiry time required.
   - 🟢 2.2.4 Session linked to `gateway_sessions`, so deleting a session deletes its tasks. The chat and user are found through the session.
-- 🔴 **Step 2.3** Create `gateway_drafts`, media waiting for an instruction.
-  - 🔴 2.3.1 Chat as the primary key, so a chat has one draft.
-  - 🔴 2.3.2 Media type limited to image, video or file.
-  - 🔴 2.3.3 Expiry time required.
+- 🟢 **Step 2.3** Create `gateway_drafts`, media waiting for an instruction. Done on 2026-12-30.
+  - 🟢 2.3.1 Session as the primary key, linked to `gateway_sessions`, so a session has one draft and deleting the session deletes it. The first design used the chat, because a draft could exist before its session. `_handle_update()` now finds or creates the session first.
+  - 🟢 2.3.2 Media type limited to image, video or file.
+  - 🟢 2.3.3 Expiry time required.
+  - 🟢 2.3.4 No caption columns. Media with a caption is sent straight away, so the caption of a new draft is always empty.
 - 🔴 **Step 2.4** Create `gateway_polls`, open polls and their latest answer.
   - 🔴 2.4.1 Poll ID as the primary key.
   - 🔴 2.4.2 Answer stored as a list of numbers, empty until someone answers.
@@ -403,7 +405,7 @@ Steps 1, 2 and 3 are the gateway's and are listed below. Steps 1, 4 and 5 are `b
   - 🟢 2.8.4 `get_session_reset_trigger()` reads the time, and `session_reset_handler.py` uses all three (step 3.8).
 - 🟡 **Step 2.7** Call the table creation from `initialise_application()`.
   - 🟢 2.7.1 `initialise_database()` in `utils_postgres/database.py` creates the tables through `request_postgres_connection()`. The functions that use a table are in its own file, such as `user_session.py`.
-  - 🟡 2.7.2 Add the tables to that function one at a time, as you asked on 2026-12-29. They are created together in one transaction at startup. The session, task and persistent tables are done.
+  - 🟡 2.7.2 Add the tables to that function one at a time, as you asked on 2026-12-29. They are created together in one transaction at startup. The session, task, draft and persistent tables are done.
   - 🟢 2.7.3 It is the first step in the list passed to `_run_startup_steps()`, before `start_queue_consumer`.
   - 🟢 2.7.4 Retry if the connection is lost, and stop start-up only for an unexpected error. `initialise_application()` already does both.
   - 🔴 2.7.5 Test on an empty database, then again with the tables already there.
@@ -428,11 +430,9 @@ CREATE TABLE IF NOT EXISTS gateway_tasks (
 );
 
 CREATE TABLE IF NOT EXISTS gateway_drafts (
-    chat_id BIGINT PRIMARY KEY,
+    session_id UUID PRIMARY KEY REFERENCES gateway_sessions (session_id) ON DELETE CASCADE,
     media_type TEXT NOT NULL CHECK (media_type IN ('image', 'video', 'file')),
     media_url TEXT NOT NULL,
-    caption TEXT NOT NULL DEFAULT '',
-    has_caption BOOLEAN NOT NULL DEFAULT FALSE,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     expires_at TIMESTAMPTZ NOT NULL
 );
@@ -463,7 +463,7 @@ CREATE TABLE IF NOT EXISTS gateway_persistent (
 - Task and session IDs use the `UUID` type with `gen_random_uuid()`, as in `V-Project-Multimedia-Application`. They were text without hyphens at first, to match the IDs the application created. Postgres now creates both, so messages carry the IDs exactly as stored. You changed this on 2026-12-30. Looking up a malformed ID raises an error instead of finding nothing.
 - A task stores its session instead of its chat. The first design copied the Redis layout, where every entry had to carry its own chat. You corrected this on 2026-12-30.
 - `user_id` is kept with the session only. The gateway serves private chats, where it equals the chat ID, and no code reads it from a task.
-- The other tables have no foreign keys. A draft can exist before its chat has a session, and a poll can outlive its task.
+- A draft is linked to its session in the same way as a task. The other tables have no foreign keys, because a poll can outlive its task.
 - The check on `gateway_alert_state.id` allows only one row.
 
 **Step 2: points to note**
@@ -482,7 +482,7 @@ Nine Redis keys become six tables, because `pending_retry` is dropped and the tw
   - 🔴 3.1.5 Test two callers at once, and a crash during a reset.
   - 🟢 3.1.6 `_handle_update()` calls `insert_session()` before anything else, through `_resolve_session_id()`. If Postgres cannot be reached or the ID is not a valid UUID, the user is asked to repeat what they said and the update is dropped, not retried. Added on 2026-12-30. The ID is then passed to `_push_task()`.
   - 🟢 3.1.7 `generate_session()` and `_get_or_create_session()` are removed. Button presses, poll events and `delivery_failed` then used `get_session_by_task()`, and since step 3.3 they use the session the message was sent for. A button pressed by someone else in a group therefore still reaches the right one.
-  - 🔴 3.1.8 **Must be done before the gateway is restarted with this code.** Clear the draft and the open polls during a reset. You decided on 2026-12-30 that this waits until both are in Postgres (steps 3.5 to 3.7). `reset_session()` did this in Redis and nothing does now, so an image sent before a reset can be added to the first message after it, for up to an hour. Tasks opened before the restart are not in Postgres and their replies are dropped, so restart with no open tasks.
+  - 🟡 3.1.8 **Must be done before the gateway is restarted with this code.** Clear the draft and the open polls during a reset. You decided on 2026-12-30 that this waits until both are in Postgres (steps 3.5 to 3.7). `reset_session()` did this in Redis. The draft part is done since 2026-12-30: a draft is deleted with its session, in an immediate, waiting or forced reset, and its timer is stopped. Nothing clears the polls of an immediate reset yet. Tasks opened before the restart are not in Postgres and their replies are dropped, so restart with no open tasks.
 - 🟢 **Step 3.2** `task:<task_id>` → `gateway_tasks`. Create a task for the chat's session, look it up, and delete it when finished. It expires after 24 hours. Functions: `create_task_mapping()`, `get_task_mapping()` and `delete_task_mapping()` were removed on 2026-12-30 and replaced by `insert_task()`, `get_chat_id()` and `delete_task()` in `utils_postgres/user_task.py`.
   - 🟢 3.2.1 Insert the task for an existing session, with an expiry of 24 hours. `_push_task()` and `_handle_reset_command()` do this with the session from `_handle_update()`. If a reset removes the session in between, or Postgres cannot be reached, the user is told the bot is gathering its thoughts and to get back in a while. The reset command keeps the "might be sick" reply.
   - 🟢 3.2.2 Every insert creates a new task, because Postgres generates the ID. Treating a repeated ID as success was dropped with it on 2026-12-30, because the application no longer supplies an ID that could repeat. If the connection drops just as a task is saved, the retry (step 1.8) creates a second one, and the first stays unused until it expires after 24 hours. A reset could wait for it.
@@ -500,13 +500,16 @@ Nine Redis keys become six tables, because `pending_retry` is dropped and the tw
 - 🟢 **Step 3.4** `session_tasks:<chat_id>` → query on `gateway_tasks`. Report whether the user has open tasks in the chat, so that a reset waits for them. Done on 2026-12-30. `session_reset_handler.py` uses `has_open_tasks()` from `utils_postgres/user_task.py` before a reset, after a task finishes and at startup. The Redis one was removed.
   - 🟢 3.4.1 Check for any unexpired task of the user in the chat, through the session.
   - 🟢 3.4.2 A failed check never resets a session. The function raises the error and the callers handle it: a `session_reset` message is processed again, startup repeats the step, and after a finished task the error is logged and the session stays marked. Returning yes instead was rejected, because an idle session would then wait for up to an hour with no task left to finish.
-- 🔴 **Step 3.5** `draft:<chat_id>` → `gateway_drafts`. Keep one draft per chat. A new draft replaces an expired one but never a live one. Look up, delete, and list all for startup. It expires after 1 hour. Functions: `create_chat_draft()`, `get_chat_draft()`, `delete_chat_draft()`, `get_all_chat_draft_ids()`.
-  - 🔴 3.5.1 Insert, replacing the existing draft only if it has expired.
-  - 🔴 3.5.2 Look up, returning the caption under its present name `text`.
-  - 🔴 3.5.3 Delete by chat.
-  - 🔴 3.5.4 List all for `close_orphaned_drafts()`.
-  - 🔴 3.5.5 On a retry, treat a draft with the same media as success.
-  - 🔴 3.5.6 Test a live draft and an expired one.
+- 🟢 **Step 3.5** `draft:<chat_id>` → `gateway_drafts`. Keep one draft per session. The table and the functions in `utils_postgres/user_draft.py` are done, and drafts are saved only in Postgres since 2026-12-30. A new draft replaces an expired one but never a live one. Look up, delete, and list all for startup. It expires after 1 hour. Functions: `create_chat_draft()`, `get_chat_draft()`, `delete_chat_draft()` and `get_all_chat_draft_ids()` were removed and replaced by `insert_draft()`, `get_draft()`, `delete_draft()` and `get_all_drafts()`.
+  - 🟢 3.5.1 Insert, replacing the existing draft only if it has expired. Done on 2026-12-30 with `insert_draft()`, which returns nothing if another live draft exists.
+  - 🟢 3.5.2 Look up, ignoring an expired draft. Done on 2026-12-30 with `get_draft()`, which returns a `Draft` from `config.py` with the session, chat, media type and link.
+  - 🟢 3.5.3 Delete by session. Done on 2026-12-30 with `delete_draft()`.
+  - 🟢 3.5.4 List all for `close_orphaned_drafts()`. Done on 2026-12-30 with `get_all_drafts()`. If Postgres is lost during startup, the step is repeated.
+  - 🟢 3.5.5 On a retry, treat a draft with the same media as success. Its expiry is renewed.
+  - 🟢 3.5.6 Test a live draft and an expired one. Done on 2026-12-30 on a temporary Postgres.
+  - 🟢 3.5.7 Use these functions in `gateway_inbound.py` and `image_draft_handler.py`, then remove the four Redis ones. Done on 2026-12-30.
+  - 🟢 3.5.8 If Postgres cannot be reached for a draft, the user is asked to repeat the message and nothing is sent. Done on 2026-12-30. With Redis, a failed look-up sent the text without its image. The draft is deleted before its timer is stopped, so a failed delete leaves the timer running.
+  - 🟢 3.5.9 The draft timer knows its session, so it deletes the draft when it closes. Done on 2026-12-30. If that fails, it is logged and the draft stays until it expires, so it can still be added to the next message.
 - 🔴 **Step 3.6** `poll:<poll_id>` → `gateway_polls`. Create, look up and delete a poll, and list all for startup. Each answer replaces the last one and renews the 10-minute expiry, in one update. Functions: `create_poll_mapping()`, `get_poll_mapping()`, `update_poll_answer()`, `delete_poll_mapping()`, `get_all_poll_ids()`.
   - 🔴 3.6.1 Insert with an expiry of 10 minutes.
   - 🔴 3.6.2 Look up, returning the same five fields as today.
@@ -533,7 +536,7 @@ Nine Redis keys become six tables, because `pending_retry` is dropped and the tw
 Rules that apply to all of step 3:
 - Each function repeats its `with request_postgres_connection()` block a limited number of times after an `OperationalError`, then returns its usual failure value. The settings for this replace `REDIS_TASK_MAX_ATTEMPTS` and `REDIS_TASK_RETRY_DELAY`.
 - Expired rows are ignored by every read and removed by the clean-up thread below (TG-15).
-- A reset deletes the session, its tasks and its waiting mark in one statement, so a crash cannot leave them half done. The draft joins them when `gateway_drafts` exists, and is in Redis until then. The lock per chat is kept for polls.
+- A reset deletes the session, its tasks and its waiting mark in one statement, so a crash cannot leave them half done. The session's draft is deleted in the same statement. The lock per chat is kept for polls.
 - An administrator whose chat has no session gets one when sending the reset command, because the command creates a task. That chat then also receives the reset notice.
 - One more behaviour changes. In Redis an expired task stays in the chat's list and delays a reset until the ceiling applies. In Postgres it stops counting once it expires.
 
@@ -561,7 +564,7 @@ Rules that apply to all of step 3:
 | `sanctuary_alert_throttle` | No | A single row, whose times are checked when read |
 
 - 🟢 **Clean-up 1** Add a setting for how often it runs. `TASK_RESET_INTERVAL_SECONDS`, every hour by default, agreed on 2026-12-30.
-- 🟡 **Clean-up 2** Write one function per table that deletes its expired rows through the adapter and returns how many were removed, so that each table keeps its queries in its own file. The thread logs the numbers. `clear_expired_task()` in `utils_postgres/user_task.py` is done and in use. Drafts and polls follow with their tables.
+- 🟡 **Clean-up 2** Write one function per table that deletes its expired rows through the adapter and returns how many were removed, so that each table keeps its queries in its own file. The thread logs the numbers. `clear_expired_task()` in `utils_postgres/user_task.py` is done and in use. `clear_expired_draft()` in `utils_postgres/user_draft.py` is also in use since 2026-12-30. Each is run separately, so a failure in one does not skip the other. Polls follow with their table.
 - 🟢 **Clean-up 3** Run it on its own thread, with start and stop functions like those of the pending-reset ceiling thread. It is in `utils_session/task_reset_handler.py`. It is separate from the ceiling thread so that a slow clean-up cannot delay a reset. An idle thread costs about 24 KB of memory and almost no CPU, measured on the Raspberry Pi.
 - 🟢 **Clean-up 4** Start it after the leftover drafts, polls and resets have been processed. Stop it before the pool closes. The first run is one interval after startup.
 - 🟢 **Clean-up 5** If a run fails, log it and try again at the next one. The thread must not end.
@@ -578,9 +581,9 @@ The full plan is in `bot_sanctuary/CODE_TODO.md` section 20. The gateway takes p
 - **Stage 7, reset.** The refresh command and its whitelist stay as they are. `bot_sanctuary` consolidates before it clears.
 
 **Still open**
-- 🟡 **P2 · BUILD** [TG-14] Create the 6 tables at startup. The session, task and persistent tables are done. Drafts, polls and the alert state remain, and `gateway_pending_resets` is not needed (step 2.5).
+- 🟡 **P2 · BUILD** [TG-14] Create the 6 tables at startup. The session, task, draft and persistent tables are done. Polls and the alert state remain, and `gateway_pending_resets` is not needed (step 2.5).
 - 🟡 **P2 · BUILD** [TG-12] Write the 9 key behaviours, keeping the retry, locking and expiry of the Redis layer, then stop using Redis. Only the connection is done.
-- 🟡 **P2 · BUILD** [TG-15] Add the clean-up thread for expired tasks, drafts and polls. The thread runs and clears tasks. Drafts and polls join it when their tables exist.
+- 🟡 **P2 · BUILD** [TG-15] Add the clean-up thread for expired tasks, drafts and polls. The thread runs and clears tasks and drafts. Polls join it when their table exists.
 - 🟢 **P2 · BUILD** Keep the pending-reset ceiling thread running after an error. Done on 2026-12-30. `_pending_reset_ceiling_loop()` logs the error and tries again on the next round. Before, one uncaught error stopped it until the gateway restarted, and the Postgres functions raise errors where the Redis ones handled their own.
 - 🔴 **P3 · DECIDE** [TG-16] Whether anything else should be wiped automatically, and after how long.
 - 🔴 **P3 · DECIDE** Whether to copy existing sessions from Redis at the switch-over. Without a copy, each chat starts a new conversation once.
