@@ -16,7 +16,7 @@ import signal
 
 from .config import settings
 from .utilities.logging_setup import setup_logging
-from .utilities.utilities import ShutdownSignal
+from .utilities.utilities import ShutdownSignal, ShutdownRequested, setShutdownCallback
 from .utilities.initialise import initialise_application, terminate_application
 
 # =============================================================================
@@ -46,15 +46,25 @@ def main():
 
     logger.info("Starting Telegram Gateway...")
 
-    signal.signal(signal.SIGINT, shutdown_event.handle_signal)
-    signal.signal(signal.SIGTERM, shutdown_event.handle_signal)
+    # From here on, SIGINT and SIGTERM raise ShutdownRequested on the main thread.
+    setShutdownCallback(shutdown_event.handle_signal)
 
-    logger.info("Telegram Gateway Initialising...")
-    initialise_application()
+    shutdown_signum = None
+    try:
+        logger.info("Telegram Gateway Initialising...")
+        initialise_application(shutdown_event)
 
-    # Block the main thread until a shutdown signal is received.
-    shutdown_event.wait()
+        # Block the main thread until a shutdown signal is received.
+        shutdown_event.wait()
+    except ShutdownRequested as e:
+        shutdown_signum = e.signum
 
+    # Later signals are ignored so they cannot interrupt the shutdown.
+    setShutdownCallback(signal.SIG_IGN)
+    if shutdown_signum is not None:
+        logger.info(f"Shutdown signal received (signum={shutdown_signum}).")
+
+    shutdown_event.trig_terminating_signal()
     logger.info("Telegram Gateway Terminating...")
     terminate_application()
 

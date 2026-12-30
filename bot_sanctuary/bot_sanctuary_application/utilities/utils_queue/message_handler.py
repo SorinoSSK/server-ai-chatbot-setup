@@ -173,7 +173,7 @@ def _handle_session_clear_request(data: dict) -> None:
     if not task_id:
         logger.error(f"Received session_clear_request with missing task_id. Message dropped: {data}")
     else:
-        handle_session_clear_request(task_id)
+        handle_session_clear_request(task_id, data.get("session_id"))
 
 def _dispatch_to_session(data: dict) -> None:
     """

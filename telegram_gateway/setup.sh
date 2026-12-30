@@ -69,6 +69,7 @@ tg_dev_run_docker()
     if [[ -n "${dev_path}" ]]; then
         echo "Exposed telegram_gateway_application."
         docker run -d \
+            --stop-timeout 20 \
             --name "${CHATBOT_TELEGRAM_GATEWAY_DEV_CONTAINER_NAME}" \
             --network "${CHATBOT_NETWORK_NAME}" \
             -e "TZ=Asia/Singapore" \
@@ -80,10 +81,14 @@ tg_dev_run_docker()
             -e "Q_PASSWORD=${CHATBOT_RABBITMQ_PASSWORD}" \
             -e "REDIS_USERNAME=${CHATBOT_REDIS_USERNAME}" \
             -e "REDIS_PASSWORD=${CHATBOT_REDIS_PASSWORD}" \
+            -e "DB_DATABASE=${CHATBOT_POSTGRES_DATABASE}" \
+            -e "DB_USER=${CHATBOT_POSTGRES_USERNAME}" \
+            -e "DB_PASSWORD=${CHATBOT_POSTGRES_PASSWORD}" \
             -v "${dev_path}/telegram_gateway_application:/telegram_gateway/telegram_gateway_application" \
             "${CHATBOT_TELEGRAM_GATEWAY_DEV_IMAGE_NAME}"
     else
         docker run -d \
+            --stop-timeout 20 \
             --name "${CHATBOT_TELEGRAM_GATEWAY_DEV_CONTAINER_NAME}" \
             --network "${CHATBOT_NETWORK_NAME}" \
             -e "TZ=Asia/Singapore" \
@@ -95,6 +100,9 @@ tg_dev_run_docker()
             -e "Q_PASSWORD=${CHATBOT_RABBITMQ_PASSWORD}" \
             -e "REDIS_USERNAME=${CHATBOT_REDIS_USERNAME}" \
             -e "REDIS_PASSWORD=${CHATBOT_REDIS_PASSWORD}" \
+            -e "DB_DATABASE=${CHATBOT_POSTGRES_DATABASE}" \
+            -e "DB_USER=${CHATBOT_POSTGRES_USERNAME}" \
+            -e "DB_PASSWORD=${CHATBOT_POSTGRES_PASSWORD}" \
             "${CHATBOT_TELEGRAM_GATEWAY_DEV_IMAGE_NAME}"
     fi
 }

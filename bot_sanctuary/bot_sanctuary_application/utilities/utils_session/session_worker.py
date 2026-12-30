@@ -233,7 +233,7 @@ def session_clear_response(task_id: str) -> None:
     finally:
         publisher.close()
 
-def _reject_session_clear_request(task_id: str) -> None:
+def _reject_session_clear_request(task_id: str, session_id: str | None) -> None:
     """
     Rejects an inbound session_clear_request because a sweep is already in progress.
 
@@ -242,6 +242,9 @@ def _reject_session_clear_request(task_id: str) -> None:
     Args:
         task_id (str):
             The task_id the rejected session_clear_request arrived on.
+
+        session_id (str | None):
+            The requesting session, which telegram_gateway uses to find the chat.
 
     Returns:
         None
@@ -255,6 +258,7 @@ def _reject_session_clear_request(task_id: str) -> None:
     try:
         payload = {
             "task_id": task_id,
+            "session_id": session_id,
             "type": "error",
             "error_type": "session_reset_in_progress",
             "message": "A global session reset is already in progress - please try again once it finishes."
@@ -342,7 +346,7 @@ def _push_scheduled_session_reset() -> None:
     finally:
         publisher.close()
 
-def handle_session_clear_request(task_id: str) -> None:
+def handle_session_clear_request(task_id: str, session_id: str | None) -> None:
     """
     Accepts or rejects an inbound session_clear_request, decided purely by whether a sweep is already in progress.
 
@@ -352,6 +356,9 @@ def handle_session_clear_request(task_id: str) -> None:
         task_id (str):
             The task_id the session_clear_request arrived on, already validated non-empty by the caller.
 
+        session_id (str | None):
+            The requesting session, passed on if the request is rejected.
+
     Returns:
         None
 
@@ -360,7 +367,7 @@ def handle_session_clear_request(task_id: str) -> None:
     """
     snapshot = _begin_session_clear_sweep()
     if snapshot is None:
-        _reject_session_clear_request(task_id)
+        _reject_session_clear_request(task_id, session_id)
     else:
         session_clear_response(task_id)
         if not snapshot:
@@ -586,13 +593,16 @@ def _extract_coding_allowed(batch: list[dict], final_task_id: str) -> bool:
             return item.get("coding_allowed", False)
     return False
 
-def _close_intermediate_task_ids(task_ids: list[str]) -> None:
+def _close_intermediate_task_ids(task_ids: list[str], session_id: str) -> None:
     """
     Publishes a silent completion marker for every task_id, on a dedicated, disposable publish connection.
 
     Args:
         task_ids (list[str]):
             Every task_id in a coalesced batch except the last one.
+
+        session_id (str):
+            The session the batch belongs to.
 
     Returns:
         None
@@ -605,7 +615,7 @@ def _close_intermediate_task_ids(task_ids: list[str]) -> None:
     publisher = RabbitMQPublisher()
     try:
         for task_id in task_ids:
-            if publisher.publish({"task_id": task_id, "type": "completed"}):
+            if publisher.publish({"task_id": task_id, "session_id": session_id, "type": "completed"}):
                 mark_task_complete(task_id)
                 logger.info(f"Closed intermediate coalesced task_id={task_id} (completed, no reply).")
             else:
@@ -807,7 +817,7 @@ class SessionWorker:
             if len(task_ids) > 1:
                 threading.Thread(
                     target=_close_intermediate_task_ids,
-                    args=(task_ids[:-1],),
+                    args=(task_ids[:-1], self.session_id),
                     daemon=True,
                     name=f"SessionWorker-{self.session_id}-closer"
                 ).start()

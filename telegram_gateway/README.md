@@ -13,6 +13,7 @@ telegram_gateway/telegram_gateway_application
 - Runs as a Docker container on the project's isolated bridge network (`chatbot-app-network`)
 - Depends on RabbitMQ for internal messaging (see `utils_queue/queue.py`)
 - Depends on Redis for task/draft/poll state (see `utils_redis/database.py`)
+- Depends on PostgreSQL at startup (see `utils_postgres/database.py`) - its tables are created at startup, but state is still kept in Redis
 - Depends on the Telegram Bot API via a bot token (see `utils_telegram/`)
 
 ### Project Structure
@@ -23,8 +24,9 @@ telegram_gateway/telegram_gateway_application
 - `utilities/utilities.py` - shared, dependency-free helpers (e.g. `ShutdownSignal`).
 - `utilities/utils_gatekeeper/` - tracks repeated access attempts from unauthorised chats.
 - `utilities/utils_queue/` - RabbitMQ connection lifecycle, inbound message dispatch, and delivery-failure reporting.
-- `utilities/utils_redis/` - Redis connection lifecycle and task/draft/poll/pending-reset state storage.
-- `utilities/utils_session/` - graceful `session_reset` handling: per-chat defer-until-idle sweep, crash-recovery resync, a bounded force-apply ceiling, orchestrator ack, the chat-facing reset notice, and `bot_started` reconciliation.
+- `utilities/utils_postgres/` - PostgreSQL connection pool lifecycle, and the queue for a full pool. Always use `request_postgres_connection()` in a `with` block.
+- `utilities/utils_redis/` - Redis connection lifecycle and task/draft/poll state storage.
+- `utilities/utils_session/` - graceful `session_reset` handling: per-chat defer-until-idle sweep, crash-recovery resync, a bounded force-apply ceiling, orchestrator ack, the chat-facing reset notice, and `bot_started` reconciliation. `task_reset_handler.py` clears expired tasks on a schedule.
 - `utilities/utils_telegram/` - Telegram Bot API integration: inbound long-polling (`gateway_inbound.py`, which also detects the admin global-reset command and enforces its whitelist) and outbound sends (`gateway_outbound.py`), with supporting behaviours (typing indicator, draft keep-alive, poll debounce, inline keyboard buttons, Markdown-to-HTML conversion) under `utils_telegram/utilities/`.
 - `data/logs/` - runtime log output (rotating daily, see Logging below).
 
@@ -35,13 +37,21 @@ telegram_gateway/telegram_gateway_application
 1. Ensures `DATA_DIR` exists and configures logging (`setup_logging()`).
 2. Registers `SIGINT`/`SIGTERM` handlers against a shared `ShutdownSignal`.
 3. Calls `initialise_application()` (`utilities/initialise.py`), which:
-   - Opens the RabbitMQ publish and consume connections, then starts the RabbitMQ consumer on its own background thread.
+   - Opens the PostgreSQL connection pool, retrying until it is reachable.
+   - Opens the RabbitMQ publish and consume connections.
+   - Creates the `gateway_sessions`, `gateway_tasks` and `gateway_persistent` tables if they do not exist (`initialise_database()`, `utils_postgres/database.py`). `gateway_persistent` always holds a single row, inserted as null if the table is empty. PostgreSQL generates every `session_id` and `task_id`. Drafts and polls still use Redis.
+   - Starts the RabbitMQ consumer on its own background thread.
    - Opens the Redis connection.
    - Sweeps Redis for any draft (`close_orphaned_drafts()`) or poll (`close_orphaned_polls()`) left behind by a previous run - each is closed out immediately, since their in-memory timers don't survive a restart.
    - Resyncs any deferred `session_reset` that became resolvable while the gateway was down (`resync_pending_resets()`, `utils_session/session_reset_handler.py`) - run only after the two sweeps above have both completed.
    - Starts the periodic `PENDING_RESET_MAX_WAIT_SECONDS` backstop sweep (`start_pending_reset_ceiling_sweep()`) - see "`session_reset`" under Response Queue Message Payloads below.
+   - Starts the hourly clean-up of expired tasks (`start_task_reset()`, `utils_session/task_reset_handler.py`).
    - Starts the Telegram long-polling loop (`poll_updates()`) on its own background thread.
 4. The main thread then blocks on `_shutdown_event.wait()` - from this point on, the application runs entirely on background threads.
+
+If PostgreSQL or RabbitMQ is lost after the first connection but before startup finishes, the step that failed is retried without a limit, and completed steps are not repeated.
+
+An unexpected error during startup is logged as critical with its traceback, then the application shuts down cleanly instead of crashing. It exits with code 0, and Docker Compose restarts it (`unless-stopped`).
 
 #### Runtime - two long-running loops
 
@@ -61,12 +71,14 @@ telegram_gateway/telegram_gateway_application
 Beyond these two loops, several short-lived per-task/per-chat background threads are spawned dynamically as needed (not part of startup) - the typing indicator (`typing_indicator.py`), the draft keep-alive cycle (`image_draft_handler.py`), and the poll answer-collection timer (`poll_response_handler.py`) - each exits on its own once its job is done.
 
 #### Shutdown
-On `SIGINT`/`SIGTERM`, the signal handler sets the shared `ShutdownSignal`, waking the blocked main thread, which calls `terminate_application()`:
+On the first `SIGINT`/`SIGTERM`, the signal handler raises `ShutdownRequested` on the main thread, during startup or while it is blocked. The handler takes no lock and logs nothing, so it cannot deadlock. `main()` catches the exception, ignores later signals, logs the one received, sets the shared `ShutdownSignal`, then calls `terminate_application()`:
 1. `stop_polling()` - signals the Telegram long-polling loop to exit (may take up to `TELEGRAM_POLL_TIMEOUT + TELEGRAM_CLIENT_TIMEOUT` if a request is already in flight).
 2. `stop_pending_reset_ceiling_sweep()` - signals the `PENDING_RESET_MAX_WAIT_SECONDS` backstop sweep to stop (may take up to `PENDING_RESET_SWEEP_INTERVAL_SECONDS`).
-3. `stop_queue_consumer()` - signals the RabbitMQ consumer to stop.
-4. `close_rabbitmq_connection()` - closes both RabbitMQ channels/connections.
-5. `close_redis_connection()` - closes the Redis client.
+3. `stop_task_reset()` - signals the clean-up of expired tasks to stop.
+4. `stop_queue_consumer()` - signals the RabbitMQ consumer to stop, and waits up to `Q_CONSUMER_STOP_TIMEOUT` for it to finish its current message.
+5. `close_rabbitmq_connection()` - closes both RabbitMQ channels/connections.
+6. `close_redis_connection()` - closes the Redis client.
+7. `close_postgres_connection()` - gives current PostgreSQL requests up to `DB_QUEUE_DRAIN_SECONDS` to finish, clears the queue, then closes the connection pool.
 
 Dynamically spawned per-task threads are daemon threads and are not explicitly joined - they die with the process rather than being waited on.
 
@@ -116,8 +128,8 @@ docker restart <docker-container-name>
 
 ### Design Decisions
 - **Long-polling, not webhooks** - `getUpdates` is used instead of a webhook, avoiding the need for a publicly reachable inbound endpoint.
-- **Identity-blind agents** - `chat_id`/`user_id` are never forwarded to downstream agents directly; a `task_id` correlates back to identity via Redis, keeping the gateway the sole holder of chat identity.
-- **`task_id` vs `session_id`** - `task_id` is the primary identifier: scoped to one request/response exchange, and deleted once that exchange's `completed`/`error` response is delivered. `session_id` is a separate, permanent identifier derived from `chat_id` (see `utils_redis/database.py::generate_session()`), mandatory on every message published to RabbitMQ in both directions, purely for segregation - deciding which chat a message belongs to - not for per-exchange correlation. It does not expire or rotate on its own; it is only cleared by an explicit, orchestrator-executed global session reset (`session_reset`, user-triggered via Telegram, see below), which also destroys every `task_id` still open under that chat, since the backend has already unwound whatever state it held for them.
+- **Identity-blind agents** - `chat_id`/`user_id` are never forwarded to downstream agents directly; a `session_id` correlates back to identity in PostgreSQL, keeping the gateway the sole holder of chat identity.
+- **`task_id` vs `session_id`** - `task_id` is the primary identifier: scoped to one request/response exchange, and deleted once that exchange's `completed`/`error` response is delivered. `session_id` is a separate, permanent identifier generated by PostgreSQL for each user in a chat (see `utils_postgres/user_session.py::insert_session()`), mandatory on every message published to RabbitMQ in both directions, purely for segregation - deciding which chat a message belongs to - not for per-exchange correlation. Every reply finds its chat through `session_id`, so a corrected reply still arrives after its task has been deleted. It does not expire or rotate on its own; it is only cleared by an explicit, orchestrator-executed global session reset (`session_reset`, user-triggered via Telegram, see below), which also destroys every `task_id` still open under that chat, since the backend has already unwound whatever state it held for them.
 - **Deferred, crash-resilient `session_reset`** - a `session_reset` never forcibly interrupts an open poll/draft-bearing task; it waits for every currently open `task_id` for that chat to naturally complete (`completed`/`error`) before applying, tracked durably in Redis (no TTL) so a gateway restart doesn't lose track of a reset still owed - see `utils_session/session_reset_handler.py` and "`session_clear_request`"/"`session_reset`"/"`session_cleared`"/"`bot_started`" below.
 - **Captionless media staged as a draft; captioned media sent as a task immediately** - a photo/video/document with a caption is already a complete input, while one without is held server-side as a draft until a finalising instruction arrives.
 - **Two-tier delivery-failure reporting** - a rejected send is reported per-task (Tier 1, actionable by retrying differently) separately from a systemic outage (Tier 2, human intervention), so a consumer of `Q_CHANNEL_OUT` can distinguish "retry this differently" from "something is broken".
@@ -130,79 +142,46 @@ docker restart <docker-container-name>
 - Only one pending draft is held per `chat_id` at a time - further media is rejected with a reminder rather than queued.
 - `sendDocument` by URL only supports `.pdf`/`.zip` files (a Telegram Bot API constraint) - other file types are rejected, and multipart upload is not implemented.
 - Draft/poll keep-alive progress is in-memory only - an application restart closes any in-flight draft/poll immediately rather than resuming it part-way through.
-- Requires RabbitMQ and Redis to be reachable at startup; Redis, in particular, is required before Telegram polling begins.
+- Requires PostgreSQL, RabbitMQ and Redis to be reachable at startup; Redis, in particular, is required before Telegram polling begins.
 - A deferred `session_reset` applies the instant its chat's open task(s) naturally clear, with no forewarning sent beforehand ("nothing is sent to the chat while a reset is only deferred/waiting" - see `session_reset` below) - in a conversation with a single message after a lull, the reset (and its notice) can land immediately behind that one reply. This is the deferred design behaving as specified, not a defect, but is worth being aware of - see `TODO.md` §8's open question on whether it needs its own mitigation.
 
 ### Redis Key Hierarchy
 
-Every key `utils_redis/database.py` generates is namespaced by `chat_id` - Redis itself has no native parent/child key relationship (keys are flat strings, there is no cascading delete), so the grouping below is a conceptual model enforced entirely by application logic, chiefly `reset_session()`.
+Every key `utils_redis/database.py` generates is namespaced by `chat_id` - Redis itself has no native parent/child key relationship (keys are flat strings, there is no cascading delete), so the grouping below is a conceptual model enforced entirely by application logic.
 
 ```text
 chat_id
- │
- ├── session:<chat_id>                         -> session_id (str)
- │     Permanent (no TTL) - created once by _get_or_create_session(),
- │     cleared only by reset_session().
- │
- ├── session_tasks:<chat_id>                   -> SET of task_id
- │     Index only - created via create_task_mapping()'s sadd().
- │     │
- │     └── task:<task_id>                      -> {"chat_id", "user_id"} (json)
- │           TTL = REDIS_TASK_MAPPING_TTL_SECONDS.
- │           One key per open task; indexed above so reset_session()
- │           can find every task_id under this chat without a SCAN.
  │
  ├── session_polls:<chat_id>                   -> SET of poll_id
  │     Index only - created via create_poll_mapping()'s sadd().
  │     │
  │     └── poll:<poll_id>                      -> {"chat_id", "task_id",
- │                                                  "message_id", "user_id",
- │                                                  "option_ids"} (json)
+ │                                                  "session_id", "message_id",
+ │                                                  "user_id", "option_ids"} (json)
  │           TTL = POLL_MAPPING_TTL_SECONDS.
  │           One key per open poll. Carries task_id back to the task
  │           that spawned it (a poll always has a parent task).
  │
- ├── draft:<chat_id>                           -> {"media_type", "media_url",
- │                                                  "text", "has_caption"} (json)
- │     TTL = DRAFT_MAPPING_TTL_SECONDS.
- │     At most one pending draft per chat_id (nx=True on write).
- │
- └── pending_reset:<chat_id>                   -> {"task_id", "created_at"} (json)
-       No TTL. Only exists while a session_reset is deferred, waiting
-       for has_open_tasks(chat_id) to go false.
+ └── draft:<chat_id>                           -> {"media_type", "media_url",
+                                                    "text", "has_caption"} (json)
+       TTL = DRAFT_MAPPING_TTL_SECONDS.
+       At most one pending draft per chat_id (nx=True on write).
 ```
 
 | Key pattern | Value | TTL | Created by | Cardinality per chat |
 |---|---|---|---|---|
-| `session:<chat_id>` | session_id | None | `_get_or_create_session()` | 1 |
-| `session_tasks:<chat_id>` | SET of task_id | None | `create_task_mapping()` | 1 (grows/shrinks) |
-| `task:<task_id>` | `{chat_id, user_id}` | `REDIS_TASK_MAPPING_TTL_SECONDS` | `create_task_mapping()` | 0..N |
 | `session_polls:<chat_id>` | SET of poll_id | None | `create_poll_mapping()` | 1 (grows/shrinks) |
-| `poll:<poll_id>` | `{chat_id, task_id, message_id, user_id, option_ids}` | `POLL_MAPPING_TTL_SECONDS` | `create_poll_mapping()` | 0..N |
+| `poll:<poll_id>` | `{chat_id, task_id, session_id, message_id, user_id, option_ids}` | `POLL_MAPPING_TTL_SECONDS` | `create_poll_mapping()` | 0..N |
 | `draft:<chat_id>` | `{media_type, media_url, text, has_caption}` | `DRAFT_MAPPING_TTL_SECONDS` | `create_chat_draft()` | 0..1 |
-| `pending_reset:<chat_id>` | `{task_id, created_at}` | None | `set_pending_reset()` | 0..1 |
 
-`session:<chat_id>` is the only permanent anchor - everything else is transient, either TTL-bound or deleted once resolved/completed. `session_tasks:<chat_id>`/`session_polls:<chat_id>` are pure indexes (pointers only, no state of their own), letting `reset_session()`/`has_open_tasks()` answer "what's open for this chat?" without a full keyspace `SCAN`. `task_id` bridges two branches: it's a member of `session_tasks:<chat_id>`, the id half of `task:<task_id>`, and also embedded inside `poll:<poll_id>` - so a poll always traces back to the task that created it.
+Sessions and tasks are in PostgreSQL (`gateway_sessions` and `gateway_tasks`). `session_polls:<chat_id>` is a pure index (pointers only, no state of its own), listing a chat's open polls without a full keyspace `SCAN`. Each `poll:<poll_id>` carries its `task_id`, so a poll always traces back to the task that created it.
 
-#### `reset_session(chat_id)` cascade
+#### What a session reset deletes
 
-`reset_session()` does not rely on any Redis-native cascading delete - it explicitly knows and deletes each key pattern above, by hand, all scoped to the same `chat_id`, under one `_get_chat_lock(chat_id)`:
+`_apply_session_reset()` in `utils_session/session_reset_handler.py` stops the chat's draft timer, reads the `session_id`, pushes `session_cleared`, then calls `delete_session(chat_id, user_id)` (`utils_postgres/user_session.py`). Pushing first means that a connection lost during the delete cannot lose the `session_id`. `bot_sanctuary` may receive the event twice, which is harmless. That one delete statement removes the session, its tasks and its waiting mark.
 
-```text
-reset_session(chat_id)                         <- everything below keyed by the SAME chat_id
- │
- ├── read   session:<chat_id>                  -> captured as cleared_session_id (for the return value)
- ├── read   session_tasks:<chat_id>            -> SMEMBERS gives the set of task_ids
- │     └── for each task_id found:
- │           delete  task:<task_id>            <- individually, one DEL per member
- ├── delete session_tasks:<chat_id>            <- the index itself
- ├── delete session:<chat_id>                  <- the session_id value is gone now
- ├── delete draft:<chat_id>                    <- via delete_chat_draft()
- └── delete session_polls:<chat_id>            <- the index itself only (see note below)
-```
-
-- **`poll:<poll_id>` is not deleted here.** Unlike `task:<task_id>`, `reset_session()` only clears the `session_polls:<chat_id>` index itself - it does not read that set's members and delete each `poll:<poll_id>` individually. Any open poll is expected to already be closed out (mapping and index entry both removed) by the caller before this runs - see `utils_queue/message_handler.py::_handle_session_reset()`. This is a defensive final sweep of the index in case one was missed, not the primary close-out path; a leftover `poll:<poll_id>` would otherwise just expire via `POLL_MAPPING_TTL_SECONDS`.
-- **`pending_reset:<chat_id>` is untouched by `reset_session()` entirely.** It's cleared independently by `clear_pending_reset()` in `utils_session/session_reset_handler.py`, on its own lifecycle - it records the reset request itself, so it can't be part of what the request it represents wipes.
+- **Drafts and polls are not cleared from Redis yet.** They are left to expire until both are in PostgreSQL (`CODE_TODO.md` step 3.1.8). A forced reset and `bot_started` still close open polls first.
+- **A waiting reset is not stored in Redis.** PostgreSQL holds it: `gateway_sessions.pending_reset` marks each waiting session, and `gateway_persistent.session_reset_trigger` holds when the reset was triggered. The mark is deleted with the session, and `_apply_session_reset()` clears the time once no session is waiting.
 
 ### Environment Variables
 
@@ -239,6 +218,7 @@ reset_session(chat_id)                         <- everything below keyed by the 
 | SESSION_RESET_ALLOWED_CHAT_IDS | Whitelist of chat IDs permitted to trigger the admin global-reset command. A `chat_id` outside this list, or text that doesn't match the command phrase, is treated as an ordinary message instead. |
 | PENDING_RESET_MAX_WAIT_SECONDS | Ceiling on how long a deferred `session_reset` may wait for its chat's open task_id(s) to naturally complete, before being force-applied regardless. |
 | PENDING_RESET_SWEEP_INTERVAL_SECONDS | How often the ceiling above is checked by the background sweep. |
+| TASK_RESET_INTERVAL_SECONDS | How often expired tasks are cleared from PostgreSQL (default 3600). |
 
 #### Telegram Delivery Behaviour
 | Variable | Purpose |
@@ -290,6 +270,7 @@ reset_session(chat_id)                         <- everything below keyed by the 
 | Q_HEARTBEAT / Q_BLOCKED_CONNECTION_TIMEOUT | RabbitMQ connection health parameters. |
 | Q_CONSUME_RETRY_DELAY | Delay before the consumer loop reconnects after a connection-level failure. |
 | Q_CONSUME_MAX_ATTEMPTS | Retry attempts for a message that fails to process before it is dropped. |
+| Q_CONSUMER_STOP_TIMEOUT | Maximum seconds to wait at shutdown for the consumer to finish its current message (default 10). |
 
 #### Redis
 | Variable | Purpose |
@@ -302,6 +283,19 @@ reset_session(chat_id)                         <- everything below keyed by the 
 | REDIS_TASK_RETRY_DELAY / REDIS_TASK_MAX_ATTEMPTS | Retry behaviour for Redis reads/writes. |
 | REDIS_TASK_MAPPING_TTL_SECONDS | Expiry for a `task_id` -> `chat_id`/`user_id` mapping. |
 | REDIS_FORCE_INFINITE_RETRY | Whether `initialise_redis_connection()` retries the startup connection indefinitely (`true`) or gives up after one attempt (`false`, default). |
+
+#### Postgres
+| Variable | Purpose |
+|-----------|---------|
+| DB_HOST / DB_PORT / DB_DATABASE | PostgreSQL connection target. |
+| DB_USER / DB_PASSWORD | PostgreSQL credentials, shared by both applications. |
+| DB_POOL_MIN_CONN / DB_POOL_MAX_CONN | Connections kept open, and the most in use at once (default 5 and 20). Further requests wait in a queue. |
+| DB_POOL_MAX_RETRY | Stale connections replaced before acquiring one fails (default 5). Keep it at least equal to DB_POOL_MIN_CONN. |
+| DB_QUEUE_TIMEOUT_SECONDS | Longest wait in the queue before a request fails (default 30). |
+| DB_QUEUE_DRAIN_SECONDS | Time given to current requests at shutdown before the queue is cleared (default 5). |
+| DB_CONNECT_TIMEOUT_SECONDS | Limit on one connection attempt. |
+| DB_CONNECT_RETRY_DELAY_SECONDS | Delay between startup connection attempts while PostgreSQL is unreachable. |
+| DB_QUERY_MAX_ATTEMPTS / DB_QUERY_RETRY_DELAY_SECONDS | Total attempts for a query whose connection fails, and the delay between them (default 3 and 1). |
 
 ### Task Queue Payload (gateway -> backend)
 
@@ -321,7 +315,7 @@ Every task the gateway pushes to RabbitMQ (`Q_CHANNEL_OUT`) shares one shape, re
 ```
 
 - `task_id`: the primary identifier for this exchange - see "`task_id` vs `session_id`" in Design Decisions above.
-- `session_id`: mandatory on every payload - resolved/lazily created via `generate_session()` (`utils_redis/database.py`) immediately before the message is built, from whichever of `chat_id`/`task_id` is available at the call site. Permanent per chat until an explicit `session_reset` - see "`task_id` vs `session_id`" in Design Decisions above.
+- `session_id`: mandatory on every payload - retrieved from PostgreSQL. A new message gets or creates its session in `_handle_update()`; a button and a poll keep the session they were sent for, and `delivery_failed` uses the one in the rejected reply. A button press or poll event is dropped if a reset has deleted that session. Permanent per user in a chat until an explicit `session_reset` - see "`task_id` vs `session_id`" in Design Decisions above.
 - `text`: always present, `""` if the update carried no text.
 - `image_url` / `video_url` / `file_url`: at most one is ever non-empty - the other two are always `""`. Resolved from Telegram's `getFile` endpoint, so the URL embeds the bot token and is only guaranteed valid by Telegram for at least 1 hour - the backend should download promptly rather than persist the URL.
 - `poll_answer`: `null`/absent on a plain text/media task. Populated only on a poll answer push, with the responder's selected option indices (Telegram's `option_ids`, indices into the original poll's `options`). Carries no `user_id` - a poll only ever has one possible responder (this gateway's 1 user : 1 chat, private-chat-only model, where `chat_id` is itself the user's Telegram `user_id`), so `task_id` already resolves the poll back to its chat unambiguously.
@@ -396,7 +390,7 @@ A specific send was rejected by Telegram (e.g. an invalid `parse_mode`, a malfor
   "reason": "..."
 }
 ```
-- `session_id`: mandatory, resolved via `generate_session()` the same as the Task Queue Payload above.
+- `session_id`: mandatory, taken from the reply that was rejected.
 - `attempted_type`: which send was attempted - `image` / `video` / `album` / `file` / `text` / `poll`.
 - `status_code`: Telegram's HTTP status code, if the request reached Telegram; `null` if caught by local validation before any request was sent.
 - `reason`: Telegram's own error description, or the local validation failure message.
@@ -453,15 +447,16 @@ Pushed once a send succeeds again after a `gateway_alert` was fired - the counte
 Pushed the moment a whitelisted admin's in-chat command (the literal text `"${TELEGRAM_BOT_NAME} refresh yourself"`, matched case-insensitively with whitespace normalised) is detected - requests that the orchestrator begin a global session reset. See `utils_telegram/gateway_inbound.py`, `utils_session/session_reset_handler.py::push_session_clear_request()`.
 
 ```json
-{"task_id": "...", "type": "session_clear_request"}
+{"task_id": "...", "session_id": "...", "type": "session_clear_request"}
 ```
+- `session_id`: the requesting session - echoed back on the `error` if the orchestrator rejects the request, so the reply finds its chat.
 - `task_id`: minted for the triggering command the same way any other task would be, so the orchestrator has something concrete to close via a `completed`/`error` if the request is ignored (e.g. a sweep is already in progress). Echoed back on the orchestrator's own `session_reset` once accepted.
 - `chat_id` deliberately not included - the orchestrator stays entirely chat-agnostic, the same "identity-blind agents" principle every other outbound payload already follows (see Design Decisions above).
 - Only ever sent for a `chat_id` in `SESSION_RESET_ALLOWED_CHAT_IDS` whose message matches the command phrase in full - any other `chat_id`, or any non-matching text, is pushed as an ordinary task instead. Not checked against a message finalising a pending draft.
 
 #### `session_cleared`
 
-Pushed once a `session_reset` (see below) has actually taken effect for a chat - the orchestrator's positive confirmation that this specific `session_id` is gone on the gateway side. See `utils_session/session_reset_handler.py::_push_session_cleared()`.
+Pushed when a `session_reset` (see below) takes effect for a chat, just before the gateway deletes the session - it tells the orchestrator that this specific `session_id` is no longer used. It can arrive twice if the gateway crashes in between. See `utils_session/session_reset_handler.py::_push_session_cleared()`.
 
 ```json
 {"task_id": null, "session_id": "...", "type": "session_cleared"}
@@ -481,13 +476,14 @@ Messages consumed by the gateway from the response queue (agent -> gateway) all 
 {"task_id": "...", "session_id": "...", "type": "<type>", ...}
 ```
 
-`task_id` is required on every payload and correlates back to a `chat_id`/`user_id` stored in Redis - responses never carry chat/user identity directly, keeping agents identity-blind. `session_id` is likewise mandatory on every payload (see "`task_id` vs `session_id`" in Design Decisions above) - the gateway itself resolves delivery via `task_id`/Redis regardless, so `session_id` here is primarily for the backend/orchestrator's own routing between multiple sessions/bots. `type` selects which of the payload shapes below applies. Consuming any payload, regardless of `type`, also stops that `task_id`'s outbound "typing..." indicator if one is active (see `utils_telegram/utilities/typing_indicator.py`) - this is not itself a distinct `type`.
+`task_id` and `session_id` are required on every payload except `session_reset` and `bot_started`. The gateway finds the `chat_id`/`user_id` in PostgreSQL through `session_id` (`get_chat_by_session()`) - responses never carry chat/user identity directly, keeping agents identity-blind. A payload with no `session_id`, or an unknown one, is logged and dropped. See "`task_id` vs `session_id`" in Design Decisions above. `type` selects which of the payload shapes below applies. Consuming any payload, regardless of `type`, also stops that `task_id`'s outbound "typing..." indicator if one is active (see `utils_telegram/utilities/typing_indicator.py`) - this is not itself a distinct `type`.
 
 #### `poll`
 Maps to Telegram's `sendPoll`.
 ```json
 {
   "task_id": "...",
+  "session_id": "...",
   "type": "poll",
   "question": "...",
   "options": ["...", "..."],
@@ -501,14 +497,14 @@ Maps to Telegram's `sendPoll`.
 #### `image`
 Maps to Telegram's `sendPhoto`.
 ```json
-{"task_id": "...", "type": "image", "url": "...", "caption": "..."}
+{"task_id": "...", "session_id": "...", "type": "image", "url": "...", "caption": "..."}
 ```
 - `caption`: optional, see caption length note below.
 
 #### `video`
 Maps to Telegram's `sendVideo`.
 ```json
-{"task_id": "...", "type": "video", "url": "...", "caption": "..."}
+{"task_id": "...", "session_id": "...", "type": "video", "url": "...", "caption": "..."}
 ```
 - `caption`: optional, see caption length note below.
 
@@ -517,6 +513,7 @@ Maps to Telegram's `sendMediaGroup`.
 ```json
 {
   "task_id": "...",
+  "session_id": "...",
   "type": "album",
   "items": [
     {"type": "photo", "url": "..."},
@@ -535,7 +532,7 @@ Maps to Telegram's `sendMediaGroup`.
 #### `file`
 Maps to Telegram's `sendDocument`.
 ```json
-{"task_id": "...", "type": "file", "url": "...", "caption": "..."}
+{"task_id": "...", "session_id": "...", "type": "file", "url": "...", "caption": "..."}
 ```
 - `caption`: optional, see caption length note below.
 - `url` is fetched by Telegram server-side, same as `image`/`video` - **but Telegram only supports sending a document by URL for `.pdf` and `.zip` files.** Any other file type sent this way is rejected; a direct multipart upload would be required instead, which is not implemented.
@@ -548,6 +545,7 @@ Maps to Telegram's `sendMessage`.
 ```json
 {
   "task_id": "...",
+  "session_id": "...",
   "type": "text",
   "text": "...",
   "buttons": [
@@ -567,14 +565,14 @@ Maps to Telegram's `sendMessage`.
 #### `completed`
 Terminal marker - no further payloads are expected for this `task_id`.
 ```json
-{"task_id": "...", "type": "completed"}
+{"task_id": "...", "session_id": "...", "type": "completed"}
 ```
-Triggers cleanup only: deletes the `task_id` mapping from Redis (the typing indicator is already stopped for every payload, per above).
+Triggers cleanup only: deletes the task from PostgreSQL (the typing indicator is already stopped for every payload, per above).
 
 #### `error`
 Signals the task ended abnormally (e.g. an agent's token budget was exhausted).
 ```json
-{"task_id": "...", "type": "error", "error_type": "token_exhausted", "message": "300"}
+{"task_id": "...", "session_id": "...", "type": "error", "error_type": "token_exhausted", "message": "300"}
 ```
 - `error_type`: short machine-readable code. Currently recognised:
   - `token_exhausted` - sends a fixed persona message.
@@ -590,10 +588,10 @@ Requests that every chat's permanent `session_id`, and every `task_id` still ope
 - `task_id`: present only when the reset was triggered by the admin command below - the same `task_id` minted for that command, echoed back once the orchestrator accepts the request. Closed out exactly like a `completed`/`error` would, since this message doubles as that signal. Absent when the orchestrator triggers a reset on its own initiative, in which case there is nothing to close.
 - Execution authority belongs to the orchestrator, not this gateway - by the time a `session_reset` reaches the gateway it is always trusted as already authorised; the whitelist itself is enforced earlier, at the point the admin command is detected (see `session_clear_request` below).
 - **Broad sweep, not chat-scoped**: regardless of whether `task_id` was present, the gateway independently sweeps every chat it currently holds a session for, deferring or applying a reset to each one purely on its own open-task state - one `session_reset` may end up affecting several chats, not just the one behind `task_id`.
-- **Deferred, not forced**: a chat with any open `task_id` (`session_tasks:<chat_id>`) does not have its reset applied yet - it's stored durably in Redis (`pending_reset:<chat_id>`, no TTL) and applied automatically the moment that chat's last open task naturally completes (`completed`/`error`) - no poll/draft is ever forcibly interrupted. A chat with no open task_id has its reset applied immediately.
+- **Deferred, not forced**: a user with any open `task_id` in the chat (`has_open_tasks()`, `utils_postgres/user_task.py`) does not have their reset applied yet - it stays marked in PostgreSQL (`gateway_sessions.pending_reset`) and is applied automatically the moment that user's last open task naturally completes (`completed`/`error`) - no poll/draft is ever forcibly interrupted. A user with no open task_id has their reset applied immediately. If the check itself fails, nothing is reset: a `session_reset` message is processed again, startup repeats the step, and after a finished task the session stays marked.
 - A gateway restart does not lose track of a reset that's still owed - `resync_pending_resets()` re-checks every deferred reset on startup and applies any that already became resolvable while the gateway was down (see Startup above).
-- **Bounded wait, not indefinite**: a deferred reset isn't left waiting forever on a `task_id` that's never going to send `completed`/`error` (e.g. a bug, a crash, a dropped message, or - for a poll specifically - see `poll_timed_out` above). Once a pending reset has been waiting longer than `PENDING_RESET_MAX_WAIT_SECONDS` (1h by default), it's force-applied regardless of whether its task_id(s) are still technically open - checked every `PENDING_RESET_SWEEP_INTERVAL_SECONDS` by a background sweep, and also on startup as part of `resync_pending_resets()`. `reset_session()` deletes every `task_id` still indexed under the chat unconditionally either way, so nothing needs special "abandoned" handling beyond the normal reset.
-- Once applied, see `utils_redis/database.py::reset_session()` for exactly what gets deleted (`session:<chat_id>`, `session_tasks:<chat_id>`, every `task:<task_id>` indexed under it, the chat's pending draft, and its poll indexing) - the chat's draft keep-alive timer (in-memory, not covered by the Redis deletion) is also stopped at this point, and (defensively, only relevant if `PENDING_RESET_MAX_WAIT_SECONDS` is misconfigured shorter than a poll's own maximum lifetime) any poll still open for the chat is closed out silently, the same way a reset always has.
+- **Bounded wait, not indefinite**: a deferred reset isn't left waiting forever on a `task_id` that's never going to send `completed`/`error` (e.g. a bug, a crash, a dropped message, or - for a poll specifically - see `poll_timed_out` above). Once `session_reset_trigger` in `gateway_persistent` is at least `PENDING_RESET_MAX_WAIT_SECONDS` old (1h by default), or is null or ahead of the current time, every waiting reset is force-applied regardless of whether its task_id(s) are still technically open. One time applies to every session, so a new `session_reset` restarts the wait for those already waiting. This is checked every `PENDING_RESET_SWEEP_INTERVAL_SECONDS` by a background sweep, and also on startup as part of `resync_pending_resets()`. `delete_session()` deletes every task of the session either way, so nothing needs special "abandoned" handling beyond the normal reset.
+- Once applied, the session and its tasks are deleted from PostgreSQL (`delete_session()`), and the chat's in-memory draft timer is stopped - see "What a session reset deletes" above. A forced reset also silently closes any poll still open for the chat, which only matters if `PENDING_RESET_MAX_WAIT_SECONDS` is set shorter than a poll's own maximum lifetime.
 - Applying a reset always does two more things, for **every** chat whose session actually gets cleared - not just the chat that triggered it: pushes a `session_cleared` event (see above) and sends a fixed, configurable chat notice (`RESET_NOTICE_MESSAGE` in `session_reset_handler.py`; no-op while unset). Nothing is sent to a chat while its reset is only deferred/waiting.
 
 #### `bot_started`
@@ -617,14 +615,17 @@ flowchart TD
     Signals --> Init["initialise_application()"]
 
     subgraph INIT["Startup (initialise.py)"]
-        Init --> RMQ["initialise_rabbitmq_connection()"]
-        RMQ --> Consumer["start_queue_consumer() - spawn thread"]
+        Init --> PG["initialise_postgres_connection()"]
+        PG --> RMQ["initialise_rabbitmq_connection()"]
+        RMQ --> Tables["initialise_database()"]
+        Tables --> Consumer["start_queue_consumer() - spawn thread"]
         Consumer --> RedisInit["initialise_redis_connection()"]
         RedisInit --> Drafts["close_orphaned_drafts()"]
         Drafts --> Polls["close_orphaned_polls()"]
         Polls --> Resync["resync_pending_resets()"]
         Resync --> Sweep["start_pending_reset_ceiling_sweep() - spawn thread"]
-        Sweep --> LongPoll["spawn poll_updates() thread"]
+        Sweep --> TaskReset["start_task_reset() - spawn thread"]
+        TaskReset --> LongPoll["spawn poll_updates() thread"]
     end
 
     LongPoll --> Block(["Main thread blocks on shutdown_event.wait()"])
@@ -653,11 +654,13 @@ flowchart TD
         T7 --> T1
     end
 
-    Block -- "SIGINT/SIGTERM" --> Term["terminate_application()"]
+    Block -- "SIGINT/SIGTERM -> ShutdownRequested" --> Term["terminate_application()"]
     Term --> S1["stop_polling()"]
     S1 --> S1b["stop_pending_reset_ceiling_sweep()"]
-    S1b --> S2["stop_queue_consumer()"]
+    S1b --> S1c["stop_task_reset()"]
+    S1c --> S2["stop_queue_consumer()"]
     S2 --> S3["close_rabbitmq_connection()"]
     S3 --> S4["close_redis_connection()"]
-    S4 --> Exit(["Process exit"])
+    S4 --> S5["close_postgres_connection()"]
+    S5 --> Exit(["Process exit"])
 ```

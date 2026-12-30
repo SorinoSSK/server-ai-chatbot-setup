@@ -14,7 +14,7 @@
 #
 # Notes       :
 #   - Owns its own JSON parsing so a malformed payload is logged and dropped rather than requeued forever.
-#   - Resolves chat_id/user_id from Redis via task_id.
+#   - Resolves chat_id from PostgreSQL via session_id, so a reply is still delivered after its task has been deleted.
 #
 # =============================================================================
 # I M P O R T   H E A D E R
@@ -22,14 +22,12 @@
 import html
 import json
 import logging
+from psycopg2 import OperationalError
 
 from ...config import settings
-from ..utils_redis.database import (
-    get_task_mapping,
-    delete_task_mapping,
-    create_poll_mapping,
-    pop_pending_retry
-)
+from ..utils_postgres.user_session import get_chat_by_session
+from ..utils_postgres.user_task import delete_task
+from ..utils_redis.database import create_poll_mapping
 from ..utils_telegram.gateway_outbound import (
     send_message,
     send_poll,
@@ -66,12 +64,14 @@ _TEXT_PARSE_MODE = "HTML"
 
 # =============================================================================
 
-def _handle_poll(task_id: str, chat_id: int, question: str, options: list, allows_multiple_answers: bool) -> None:
+def _handle_poll(task_id: str, session_id: str, chat_id: int, question: str, options: list, allows_multiple_answers: bool) -> None:
     """
     Handle a poll response payload - sends it via Telegram's sendPoll endpoint and starts its answer-collection timer.
 
     Args:
         task_id (str)
+
+        session_id (str)
 
         chat_id (int)
 
@@ -101,16 +101,16 @@ def _handle_poll(task_id: str, chat_id: int, question: str, options: list, allow
             return
         else:
             if result.get("error"):
-                push_tier1_delivery_failed(task_id, "poll", result.get("status_code"), result.get("reason"))
+                push_tier1_delivery_failed(task_id, session_id, "poll", result.get("status_code"), result.get("reason"))
                 return
             else:
                 poll_id = result["poll_id"]
-                if create_poll_mapping(poll_id, chat_id, task_id, result["message_id"]):
+                if create_poll_mapping(poll_id, chat_id, task_id, session_id, result["message_id"]):
                     start_poll_timer(poll_id, chat_id)
                 else:
                     logger.error(f"Failed to create poll mapping for poll_id={poll_id} (task_id={task_id}). Answers to this poll will not be collected.")
 
-def _send_media_with_caption(send_func, attempted_type: str, task_id: str, chat_id: int, url: str, message: str) -> None:
+def _send_media_with_caption(send_func, attempted_type: str, task_id: str, session_id: str, chat_id: int, url: str, message: str) -> None:
     """
     Sends media via send_func, splitting an overlong caption into a separate follow-up text message.
 
@@ -122,6 +122,8 @@ def _send_media_with_caption(send_func, attempted_type: str, task_id: str, chat_
             "image" | "video" | "file" - passed straight through to a Tier 1 event, if raised.
 
         task_id (str)
+
+        session_id (str)
 
         chat_id (int)
 
@@ -145,19 +147,21 @@ def _send_media_with_caption(send_func, attempted_type: str, task_id: str, chat_
         if result is True:
             send_message(chat_id, remainder)
         elif isinstance(result, dict):
-            push_tier1_delivery_failed(task_id, attempted_type, result.get("status_code"), result.get("reason"))
+            push_tier1_delivery_failed(task_id, session_id, attempted_type, result.get("status_code"), result.get("reason"))
     else:
         result = send_func(chat_id, url, message)
         if isinstance(result, dict):
-            push_tier1_delivery_failed(task_id, attempted_type, result.get("status_code"), result.get("reason"))
+            push_tier1_delivery_failed(task_id, session_id, attempted_type, result.get("status_code"), result.get("reason"))
 
-def _handle_image(task_id: str, chat_id: int, url: str, message: str) -> None:
+def _handle_image(task_id: str, session_id: str, chat_id: int, url: str, message: str) -> None:
     """
     Handle an image response payload - sends it via Telegram's sendPhoto endpoint.
 
     Args:
         task_id (str)
 
+        session_id (str)
+
         chat_id (int)
 
         url (str)
@@ -168,15 +172,17 @@ def _handle_image(task_id: str, chat_id: int, url: str, message: str) -> None:
     Returns:
         None
     """
-    _send_media_with_caption(send_photo, "image", task_id, chat_id, url, message)
+    _send_media_with_caption(send_photo, "image", task_id, session_id, chat_id, url, message)
 
-def _handle_video(task_id: str, chat_id: int, url: str, message: str) -> None:
+def _handle_video(task_id: str, session_id: str, chat_id: int, url: str, message: str) -> None:
     """
     Handle a video response payload - sends it via Telegram's sendVideo endpoint.
 
     Args:
         task_id (str)
 
+        session_id (str)
+
         chat_id (int)
 
         url (str)
@@ -187,7 +193,7 @@ def _handle_video(task_id: str, chat_id: int, url: str, message: str) -> None:
     Returns:
         None
     """
-    _send_media_with_caption(send_video, "video", task_id, chat_id, url, message)
+    _send_media_with_caption(send_video, "video", task_id, session_id, chat_id, url, message)
 
 def _is_valid_album_item(item: dict) -> bool:
     """
@@ -202,12 +208,14 @@ def _is_valid_album_item(item: dict) -> bool:
     """
     return isinstance(item, dict) and item.get("type") in ("photo", "video") and bool(item.get("url"))
 
-def _send_album_chunk(task_id: str, chat_id: int, chunk: list) -> None:
+def _send_album_chunk(task_id: str, session_id: str, chat_id: int, chunk: list) -> None:
     """
     Sends a single album chunk of at most 10 items, falling back to sendPhoto/sendVideo if it has only 1.
 
     Args:
         task_id (str)
+
+        session_id (str)
 
         chat_id (int)
 
@@ -232,14 +240,16 @@ def _send_album_chunk(task_id: str, chat_id: int, chunk: list) -> None:
         result = send_media_group(chat_id, chunk)
 
     if isinstance(result, dict):
-        push_tier1_delivery_failed(task_id, "album", result.get("status_code"), result.get("reason"))
+        push_tier1_delivery_failed(task_id, session_id, "album", result.get("status_code"), result.get("reason"))
 
-def _handle_album(task_id: str, chat_id: int, items: list) -> None:
+def _handle_album(task_id: str, session_id: str, chat_id: int, items: list) -> None:
     """
     Handle an album response payload - sends it via Telegram's sendMediaGroup endpoint.
 
     Args:
         task_id (str)
+
+        session_id (str)
 
         chat_id (int)
 
@@ -260,16 +270,18 @@ def _handle_album(task_id: str, chat_id: int, items: list) -> None:
     elif len(items) > 10:
         logger.info(f"Album payload for chat_id={chat_id} has {len(items)} items. Splitting into multiple sends.")
         for start in range(0, len(items), 10):
-            _send_album_chunk(task_id, chat_id, items[start:start + 10])
+            _send_album_chunk(task_id, session_id, chat_id, items[start:start + 10])
     else:
-        _send_album_chunk(task_id, chat_id, items)
+        _send_album_chunk(task_id, session_id, chat_id, items)
 
-def _handle_file(task_id: str, chat_id: int, url: str, message: str) -> None:
+def _handle_file(task_id: str, session_id: str, chat_id: int, url: str, message: str) -> None:
     """
     Handle a file response payload - sends it via Telegram's sendDocument endpoint.
 
     Args:
         task_id (str)
+
+        session_id (str)
 
         chat_id (int)
 
@@ -281,9 +293,9 @@ def _handle_file(task_id: str, chat_id: int, url: str, message: str) -> None:
     Returns:
         None
     """
-    _send_media_with_caption(send_document, "file", task_id, chat_id, url, message)
+    _send_media_with_caption(send_document, "file", task_id, session_id, chat_id, url, message)
 
-def _build_button_rows(chat_id: int, task_id: str, rows: list[list[dict]]) -> list[list[dict]]:
+def _build_button_rows(chat_id: int, task_id: str, session_id: str, rows: list[list[dict]]) -> list[list[dict]]:
     """
     Registers each button spec into a bot-issued callback_data token, ready for send_message_with_buttons().
 
@@ -292,6 +304,9 @@ def _build_button_rows(chat_id: int, task_id: str, rows: list[list[dict]]) -> li
 
         task_id (str):
             The task_id this buttoned message is being published against - threaded through to register_bot_button() so a later press can be routed back onto this same task_id.
+
+        session_id (str):
+            The session the press is sent back to.
 
         rows (list[list[dict]]):
             Rows of button specs, each {"text": str, "purpose": str, "payload": dict (optional)}.
@@ -313,6 +328,7 @@ def _build_button_rows(chat_id: int, task_id: str, rows: list[list[dict]]) -> li
                 button.get("purpose"),
                 chat_id,
                 task_id,
+                session_id,
                 button.get("payload")
             )) is not None
         ]
@@ -390,12 +406,14 @@ def _split_for_telegram(message: str) -> list[str]:
         _flush()
         return chunks
 
-def _handle_text(task_id: str, chat_id: int, message: str, buttons: list[list[dict]] | None = None) -> None:
+def _handle_text(task_id: str, session_id: str, chat_id: int, message: str, buttons: list[list[dict]] | None = None) -> None:
     """
     Handle a text response payload - sends message to the user as-is, optionally with inline keyboard buttons.
 
     Args:
         task_id (str)
+
+        session_id (str)
 
         chat_id (int)
 
@@ -414,17 +432,17 @@ def _handle_text(task_id: str, chat_id: int, message: str, buttons: list[list[di
         - Either path: a rejected send is reported as a Tier 1 delivery_failed event - see error_handling.py.
         - Only message's own text is converted - a button's "text" label is sent as-is, unconverted.
     """
-    rows = _build_button_rows(chat_id, task_id, buttons) if buttons else []
+    rows = _build_button_rows(chat_id, task_id, session_id, buttons) if buttons else []
     if rows:
         html_message = to_telegram_html(message)
         result = send_message_with_buttons(chat_id, html_message, rows, parse_mode=_TEXT_PARSE_MODE)
         if isinstance(result, dict):
-            push_tier1_delivery_failed(task_id, "text", result.get("status_code"), result.get("reason"))
+            push_tier1_delivery_failed(task_id, session_id, "text", result.get("status_code"), result.get("reason"))
     else:
         for chunk in _split_for_telegram(message):
             result = send_message(chat_id, chunk, parse_mode=_TEXT_PARSE_MODE)
             if isinstance(result, dict):
-                push_tier1_delivery_failed(task_id, "text", result.get("status_code"), result.get("reason"))
+                push_tier1_delivery_failed(task_id, session_id, "text", result.get("status_code"), result.get("reason"))
                 break
 
 def _format_duration(seconds: int) -> str | None:
@@ -454,30 +472,27 @@ def _format_duration(seconds: int) -> str | None:
             else:
                 return f"{hours} hour{'s' if hours != 1 else ''}"
 
-def _handle_completed(task_id: str, chat_id: int) -> None:
+def _handle_completed(task_id: str, chat_id: int, user_id: int) -> None:
     """
-    Handle a completed marker payload - deletes the task's Redis mapping, unless a Tier 1 delivery retry is still outstanding for it.
+    Handle a completed marker payload - deletes the task.
 
     Args:
         task_id (str)
 
-        chat_id (int):
-            Passed through to delete_task_mapping() so the task_id is also unindexed from session_tasks:<chat_id> - see utils_redis/database.py.
+        chat_id (int)
+
+        user_id (int)
 
     Returns:
         None
 
     Notes:
-        - If a Tier 1 delivery_failed retry is outstanding for task_id (see error_handling.py::push_tier1_delivery_failed()), its mapping is deliberately kept alive here instead of being deleted - the corrective reply bot_sanctuary is expected to publish for this same task_id still needs it. That retry's own eventual completed marker will find no pending_retry left (already consumed here) and delete the mapping for real.
-        - Deliberately not mirrored in _handle_error() - an error marker means bot_sanctuary hit a blocking failure of its own, with no corrective retry ever coming for that task_id, unlike a Tier 1 delivery_failed, which specifically exists to request one.
-        - Also gives a deferred session_reset for chat_id a chance to resolve now that this task_id no longer counts as open - see utils_session/session_reset_handler.py::resolve_pending_reset_if_ready(). Skipped when a retry is outstanding, since the task isn't actually closed yet.
+        - A corrected reply that follows a delivery_failed event still finds its chat, since replies are routed by session_id.
+        - Also gives a deferred session_reset for chat_id a chance to resolve now that this task_id no longer counts as open - see utils_session/session_reset_handler.py::resolve_pending_reset_if_ready().
     """
-    if pop_pending_retry(task_id):
-        logger.info(f"Task task_id={task_id} completed, but a Tier 1 delivery retry is outstanding for it - keeping its mapping alive rather than deleting.")
-    else:
-        deleted = delete_task_mapping(task_id, chat_id)
-        logger.info(f"Task task_id={task_id} completed. Is mapping deleted successfully: {deleted}.")
-        resolve_pending_reset_if_ready(chat_id)
+    deleted = delete_task(task_id) is not None
+    logger.info(f"Task task_id={task_id} completed. Is task deleted successfully: {deleted}.")
+    resolve_pending_reset_if_ready(chat_id, user_id)
 
 def _handle_session_reset(task_id: str | None) -> None:
     """
@@ -513,14 +528,16 @@ def _handle_bot_started() -> None:
     """
     resolve_pending_resets_on_bot_started()
 
-def _handle_error(task_id: str, chat_id: int, error_type: str, message: str) -> None:
+def _handle_error(task_id: str, chat_id: int, user_id: int, error_type: str, message: str) -> None:
     """
-    Handle an error payload - notifies the user and cleans up the task's Redis mapping.
+    Handle an error payload - notifies the user and deletes the task.
 
     Args:
         task_id (str)
 
         chat_id (int)
+
+        user_id (int)
 
         error_type (str)
 
@@ -560,9 +577,13 @@ def _handle_error(task_id: str, chat_id: int, error_type: str, message: str) -> 
             parse_mode="HTML"
         )
 
-    deleted = delete_task_mapping(task_id, chat_id)
-    logger.info(f"Task task_id={task_id} errored (error_type={error_type}). Is mapping deleted successfully: {deleted}.")
-    resolve_pending_reset_if_ready(chat_id)
+    try:
+        deleted = delete_task(task_id) is not None
+    except OperationalError:
+        deleted = False
+
+    logger.info(f"Task task_id={task_id} errored (error_type={error_type}). Is task deleted successfully: {deleted}.")
+    resolve_pending_reset_if_ready(chat_id, user_id)
 
 def process_message(payload: str) -> None:
     """
@@ -570,15 +591,15 @@ def process_message(payload: str) -> None:
 
     Args:
         payload (str):
-            Raw JSON-encoded message body, expected to contain a task_id field - except session_reset (may arrive with no task_id) and bot_started (carries no task_id at all - see Notes).
+            Raw JSON-encoded message body, expected to contain a task_id and session_id field - except session_reset (may arrive with no task_id) and bot_started (carries no task_id at all - see Notes).
 
     Returns:
         None
 
     Notes:
-        - Invalid/non-object JSON, a missing task_id, an unknown task_id mapping, or an unrecognised type are each logged and dropped rather than raised.
+        - Invalid/non-object JSON, a missing task_id or session_id, an unknown session_id, or an unrecognised type are each logged and dropped rather than raised.
         - Dispatches by data["type"] to a _handle_* function.
-        - session_reset and bot_started are both dispatched ahead of every other type's shared task_id/get_task_mapping() gate below - session_reset may arrive with no task_id at all, and bot_started carries no task_id/chat_id/session_id fields whatsoever - see utils_session/session_reset_handler.py.
+        - session_reset and bot_started are both dispatched ahead of every other type's shared task_id/session_id gate below - session_reset may arrive with no task_id at all, and bot_started carries no task_id/chat_id/session_id fields whatsoever - see utils_session/session_reset_handler.py.
     """
     try:
         data = json.loads(payload)
@@ -592,6 +613,7 @@ def process_message(payload: str) -> None:
     else:
         message_type = data.get("type")
         task_id = data.get("task_id")
+        session_id = data.get("session_id")
 
         if message_type == "session_reset":
             if task_id:
@@ -601,41 +623,43 @@ def process_message(payload: str) -> None:
             _handle_bot_started()
         elif not task_id:
             logger.critical(f"Received RabbitMQ message with missing task_id field: {payload}")
+        elif not session_id:
+            stop_typing(task_id)
+            logger.critical(f"Received RabbitMQ message with missing session_id field: {payload}")
         else:
             stop_typing(task_id)
 
-            mapping = get_task_mapping(task_id)
-            if not mapping:
-                logger.error(f"No task mapping found in Redis for task_id={task_id}. Message dropped.")
+            chat = get_chat_by_session(session_id)
+            if chat is None:
+                logger.error(f"No session found for session_id={session_id} (task_id={task_id}). Message dropped.")
             else:
-                chat_id = mapping.get("chat_id")
-
                 if message_type == "poll":
                     _handle_poll(
                         task_id,
-                        chat_id,
+                        session_id,
+                        chat.chat_id,
                         data.get("question"),
                         data.get("options"),
                         data.get("allows_multiple_answers")
                     )
                 elif message_type == "image":
-                    _handle_image(task_id, chat_id, data.get("url"), data.get("caption"))
+                    _handle_image(task_id, session_id, chat.chat_id, data.get("url"), data.get("caption"))
                 elif message_type == "video":
-                    _handle_video(task_id, chat_id, data.get("url"), data.get("caption"))
+                    _handle_video(task_id, session_id, chat.chat_id, data.get("url"), data.get("caption"))
                 elif message_type == "album":
-                    _handle_album(task_id, chat_id, data.get("items"))
+                    _handle_album(task_id, session_id, chat.chat_id, data.get("items"))
                 elif message_type == "file":
-                    _handle_file(task_id, chat_id, data.get("url"), data.get("caption"))
+                    _handle_file(task_id, session_id, chat.chat_id, data.get("url"), data.get("caption"))
                 elif message_type == "text":
-                    _handle_text(task_id, chat_id, data.get("text"), data.get("buttons"))
+                    _handle_text(task_id, session_id, chat.chat_id, data.get("text"), data.get("buttons"))
                 elif message_type == "completed":
-                    _handle_completed(task_id, chat_id)
+                    _handle_completed(task_id, chat.chat_id, chat.user_id)
                 elif message_type == "error":
-                    _handle_error(task_id, chat_id, data.get("error_type"), data.get("message"))
+                    _handle_error(task_id, chat.chat_id, chat.user_id, data.get("error_type"), data.get("message"))
                 else:
                     logger.error(f"Received RabbitMQ message with unknown type={message_type}: {payload}")
 
                 if message_type in ("poll", "image", "video", "album", "file", "text"):
-                    logger.info(f"Routed {message_type} response for task_id={task_id} (chat_id={chat_id}) to its handler.")
+                    logger.info(f"Routed {message_type} response for task_id={task_id} (chat_id={chat.chat_id}) to its handler.")
 
 # =============================================================================

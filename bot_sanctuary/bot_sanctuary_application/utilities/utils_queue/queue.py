@@ -22,6 +22,7 @@ import logging
 import threading
 
 from ...config import settings
+from ..utilities import ShutdownSignal
 from .message_handler import process_message
 
 # =============================================================================
@@ -92,29 +93,35 @@ def _initialise_rabbitmq_consume_connection() -> None:
         else:
             logger.warning("Reinitialisation of RabbitMQ consume connection occured. No new RabbitMQ initialisation is made.")
 
-def initialise_rabbitmq_connection() -> None:
+def initialise_rabbitmq_connection(shutdown_event: ShutdownSignal) -> bool:
     """
     Initialises the RabbitMQ consume connection.
 
-    Retries indefinitely, with a fixed delay between attempts, whenever RabbitMQ is not yet reachable.
+    Retries indefinitely, with a fixed delay between attempts, until RabbitMQ is reachable or shutdown is requested.
 
     Args:
-        None
+        shutdown_event (ShutdownSignal):
+            Signal set when a shutdown has been requested.
 
     Returns:
-        None
+        bool:
+            True once connected; False if shutdown was requested first.
 
     Notes:
         - Intended for startup use, so a transient RabbitMQ-not-yet-available condition does not crash-exit the application.
-        - Any exception other than a connection error still propagates immediately and is not retried.
+        - Any exception other than a connection or host name error still propagates immediately and is not retried.
     """
-    while True:
+    while not shutdown_event.is_terminating():
         try:
             _initialise_rabbitmq_consume_connection()
-            return
-        except pika.exceptions.AMQPConnectionError as e:
+            return True
+        # pika raises some failures, such as an unresolvable host name, as a plain OSError.
+        except (pika.exceptions.AMQPConnectionError, OSError) as e:
             logger.warning(f"RabbitMQ not reachable yet at startup: {e}. Retrying in {settings.Q_CONNECT_RETRY_DELAY_SECONDS}s...")
-            time.sleep(settings.Q_CONNECT_RETRY_DELAY_SECONDS)
+            shutdown_event.wait(timeout=settings.Q_CONNECT_RETRY_DELAY_SECONDS)
+
+    logger.info("Shutdown requested while still connecting to RabbitMQ.")
+    return False
 
 def close_rabbitmq_connection() -> None:
     """
@@ -133,12 +140,18 @@ def close_rabbitmq_connection() -> None:
 
     with _lock_consume:
         if _channel_consume and _channel_consume.is_open:
-            _channel_consume.close()
-            logger.info("RabbitMQ consume channel has been closed.")
+            try:
+                _channel_consume.close()
+                logger.info("RabbitMQ consume channel has been closed.")
+            except Exception as e:
+                logger.warning(f"RabbitMQ consume channel could not be closed cleanly: {e}")
 
         if _connection_consume and _connection_consume.is_open:
-            _connection_consume.close()
-            logger.info("RabbitMQ consume connection has been closed.")
+            try:
+                _connection_consume.close()
+                logger.info("RabbitMQ consume connection has been closed.")
+            except Exception as e:
+                logger.warning(f"RabbitMQ consume connection could not be closed cleanly: {e}")
 
 def _get_rabbitmq_consume_channel() -> pika.adapters.blocking_connection.BlockingChannel:
     """
@@ -254,18 +267,32 @@ def start_queue_consumer() -> None:
             )
             _consumer_thread.start()
 
-def stop_queue_consumer() -> None:
+def is_consumer_alive() -> bool:
     """
-    Stop the background queue consumer.
+    Checks whether the background queue consumer thread is running.
 
     Args:
         None
 
     Returns:
+        bool:
+            True if the consumer thread is alive; otherwise False.
+    """
+    return _consumer_thread is not None and _consumer_thread.is_alive()
+
+def stop_queue_consumer() -> bool:
+    """
+    Stops the background queue consumer and waits for it to finish its current message.
+
+    Args:
         None
 
+    Returns:
+        bool:
+            True if the consumer has stopped; False if it is still running after Q_CONSUMER_STOP_TIMEOUT.
+
     Notes:
-        - Does not wait for the consumer thread to actually terminate.
+        - Connections should only be closed after this returns, since the consumer may still be using them.
     """
     global _consumer_running
     with _lock_consume:
@@ -275,6 +302,17 @@ def stop_queue_consumer() -> None:
                 _connection_consume.add_callback_threadsafe(_channel_consume.stop_consuming)
             except Exception:
                 logger.exception("Failed to schedule RabbitMQ consumer stop.")
+
+    # Waits outside the lock, because the consumer may need it to finish.
+    if _consumer_thread is not None:
+        _consumer_thread.join(timeout=settings.Q_CONSUMER_STOP_TIMEOUT)
+
+    if is_consumer_alive():
+        logger.warning(f"RabbitMQ consumer thread did not stop within {settings.Q_CONSUMER_STOP_TIMEOUT}s.")
+        return False
+    else:
+        logger.info("RabbitMQ consumer thread stopped cleanly.")
+        return True
 
 # =============================================================================
 # P U B L I S H I N G  (per-thread, not shared - see module header)

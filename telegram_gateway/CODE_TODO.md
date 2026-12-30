@@ -1,48 +1,53 @@
 # TODO Record for Telegram Gateway
 
-Tracks the design goals of `telegram_gateway`, the Telegram-facing service that translates between Telegram and the RabbitMQ queues shared with `bot_sanctuary`, and where each one stands. Section numbers are referenced from `bot_sanctuary/CODE_TODO.md`, so they are kept stable. Findings labelled CCR-nnn come from `CODE_NON_COMPLIANCE.md`, a protected record that is never edited here, so whether each finding should be marked resolved is for that file's owner. This record was regrouped from an earlier chronological version into the status-table layout used by the `V-Project-Multimedia-Application` TODO files. Decisions, rejected alternatives and history are kept inside each section, and the earlier version remains in git history.
+Summarises what has been built in `telegram_gateway`, how it behaves, why it behaves that way, and what is still open. The gateway is the only service that talks to Telegram, and it exchanges messages with `bot_sanctuary` over RabbitMQ.
 
-**Status key:** 🟢 Closed = finished. ⚪ Superseded = replaced by a later design, kept for history. 🟡 Ongoing = partly done, work remains. 🔴 Open = not started or undecided.
+Condensed on 2026-12-28 from a longer record. Obsolete items were removed, and doubtful ones were checked against the code first. The full earlier text, including every rejected alternative, is in git at commit `15e1d35`. Section numbers and IDs are kept stable because other files refer to them, so IDs have gaps and are never reused. Findings labelled CCR-nnn belong to `CODE_NON_COMPLIANCE.md`, a protected record that is never edited from here.
 
-**Priority key (my proposal, change freely):** **P1** = do next: a live bug, a feature that does not work, or something other work waits on. **P2** = should be done soon: a known gap with limited impact or a workaround. **P3** = optional, or whenever convenient.
+**Status key:** 🟢 Closed = finished. 🟡 Ongoing = partly done, work remains. 🔴 Open = not started or undecided.
 
-**Action key:** **DECIDE** = needs your decision. **BUILD** = implementation work. **TEST** = verify, change nothing unless it fails. **CHECK** = confirm a fact. **DOC** = documentation only. Every unresolved bullet in a section starts with 🔴, then its priority and action, for example `🔴 **P2 · DECIDE** [TG-07]`. P1 and P2 items also carry an ID that matches the action list below. Resolved questions are struck through or moved to Closed and Decided.
+**Priority key:** **P1** = do next, because other work waits on it. **P2** = should be done soon. **P3** = optional, or whenever convenient.
 
-| # | Topic | Status | Top open priority | Next step |
-|---|-------|--------|-------------------|-----------|
-| 1 | Admin-triggered global session reset | 🟡 Ongoing | P3 | Retire the `session_cleared` event on both sides |
-| 2 | Graceful `session_reset` (deferred reset, crash-resilient ack) | 🟡 Ongoing | P3 | Decide the "unsignalled reset after a lull" behaviour |
-| 3 | Agent-call access tier (`coding_allowed`) | 🟡 Ongoing | P2 | Give it its own whitelist variable (TG-09) |
-| 4 | Draft keep-alive button does not extend the timer | 🔴 Open | P1 | Rework `_draft_loop()` to the confirmed +5 minute mechanic (TG-02) |
-| 5 | Startup connection retry (RabbitMQ and Redis) | 🟢 Closed | P3 | Revisit the `REDIS_FORCE_INFINITE_RETRY` default |
-| 6 | `gateway_recover` (Tier 2) and alert persistence | 🟡 Ongoing | P2 | Exercise an alert-to-recovery cycle end to end (TG-05, TG-06) |
-| 7 | Concurrency fixes for Tier 2 publish and the publish channel | 🟢 Closed | P3 | Optional load test (not load-tested) |
-| 8 | Redis retry on every primitive | 🟢 Closed | none | None |
-| 9 | Timezone awareness and central time retrieval | 🟢 Closed | none | None |
-| 10 | Markdown to Telegram HTML conversion | 🟡 Ongoing | P2 | Test against a live send (TG-04) |
-| 11 | Button press with an unwired `purpose` | 🟢 Closed | P3 | None |
-| 12 | `delivery_failed` retry versus `completed`, and message length | 🟡 Ongoing | P2 | Length guard on the caption overflow message (TG-03) |
-| 13 | `billing_exhausted` message and button | 🔴 Open | P2 | Decide what the button click should do (TG-07) |
-| 14 | Captioned media accepted as input, not a draft | 🟡 Ongoing | P1 | Test against a live bot (TG-01) |
-| 15 | Stable `memory_id` for long-term memory | 🔴 Open | P2 | Mint and send `memory_id` (TG-11), once BS-33 is approved |
+**Action key:** **DECIDE** = needs your decision. **BUILD** = implementation work. **TEST** = verify, change nothing unless it fails. **CHECK** = confirm a fact. **DOC** = documentation only.
 
-**Action list: everything still to resolve, highest priority first.** The ID on each row is repeated on the matching bullet in its section.
+| # | Topic | Status | Next step |
+|---|-------|--------|-----------|
+| 1 | Admin-triggered global session reset | 🟡 Ongoing | Optional items only |
+| 2 | Graceful `session_reset` | 🟢 Closed | None |
+| 3 | Agent-call access tier (`coding_allowed`) | 🟡 Ongoing | Its own whitelist (TG-09) |
+| 4 | Draft keep-alive button | 🟡 Ongoing | Let each press add time (TG-02) |
+| 5 | Startup connection retry | 🟢 Closed | None |
+| 6 | `gateway_recover` and alert persistence | 🟡 Ongoing | End-to-end test (TG-05) |
+| 7 | Alert ordering and publish-channel safety | 🟢 Closed | None |
+| 8 | Redis retry | 🟢 Closed | None |
+| 9 | Timezone and central time | 🟢 Closed | None |
+| 10 | Markdown to Telegram HTML | 🟡 Ongoing | Live test (TG-04) |
+| 11 | Button presses | 🟢 Closed | None |
+| 12 | Failed-delivery retry and message length | 🟡 Ongoing | Caption overflow (TG-03) |
+| 13 | `billing_exhausted` message and button | 🔴 Open | Decide the button's action (TG-07) |
+| 14 | Captioned media sent straight away | 🟡 Ongoing | Live test (TG-01) |
+| 15 | Postgres and `workspace_id` | 🟡 Ongoing | Create the tables (TG-14) |
+| 16 | Start-up and shutdown concerns | 🟡 Ongoing | Publish retry (TG-20) |
+
+**Action list: P1 and P2 items, highest priority first.**
 
 | ID | Pri | Action | What | § |
 |----|-----|--------|------|---|
-| TG-01 | P1 | TEST | Send a captioned image, video and file (expect one task each), a captionless one (expect a draft), a whitespace-only caption, an edited caption, and a captioned item while a draft is pending | 14 |
-| TG-02 | P1 | BUILD | Rework the draft keep-alive so each button press adds 5 minutes to the wait, up to the 55 minute cap | 4 |
-| TG-03 | P2 | BUILD | Add a length guard and a Tier 1 report to the caption overflow message | 12 |
-| TG-04 | P2 | TEST | Check Markdown to HTML conversion on a live send (`**bold**`, `*bold*`, literal `<` and `&`) | 10 |
-| TG-05 | P2 | TEST | Force an alert, let a send succeed, confirm one `gateway_recover`; repeat across a restart | 6 |
-| TG-06 | P2 | CHECK | Confirm `type: "gateway_recover"` is what the backend consumer expects | 6 |
-| TG-07 | P2 | DECIDE | What the `billing_exhausted` button click does after starting typing (blocks TG-10) | 13 |
-| TG-08 | P2 | CHECK | Section 4's root-cause text says the loop advances whether or not the button is pressed, but `_draft_loop()` now closes an unanswered cycle. Confirm current behaviour and correct section 4 before TG-02 | 4 |
-| TG-09 | P2 | BUILD | Give `coding_allowed` its own whitelist variable (needs the name, a P3 question) | 3 |
-| TG-10 | P2 | BUILD | Implement the `billing_exhausted` branch and button (after TG-07) | 13 |
-| TG-11 | P2 | BUILD | Mint a stable `memory_id` per chat that `reset_session()` never clears, and send it on every payload that carries `session_id` (blocked by `bot_sanctuary` BS-33) | 15 |
+| TG-01 | P1 | TEST | Captioned and captionless media on a live bot | 14 |
+| TG-02 | P2 | BUILD | Let every button press add 5 minutes | 4 |
+| TG-03 | P2 | BUILD | Length check for caption overflow | 12 |
+| TG-04 | P2 | TEST | Formatting on a live message | 10 |
+| TG-05 | P2 | TEST | A full alert and recovery, including a restart | 6 |
+| TG-07 | P2 | DECIDE | What the `billing_exhausted` button does | 13 |
+| TG-09 | P2 | DECIDE, BUILD | A separate whitelist for `coding_allowed` | 3 |
+| TG-10 | P2 | BUILD, DOC | The `billing_exhausted` message and button (blocked by TG-07) | 13 |
+| TG-14 | P2 | BUILD | Create the 6 gateway tables at startup (2 of 6 done) | 15 |
+| TG-12 | P2 | BUILD | Write the 9 gateway key behaviours on Postgres and stop using Redis (blocked by TG-14, switch-over also by `bot_sanctuary` BS-47) | 15 |
+| TG-15 | P2 | BUILD | Clean-up thread for expired rows (tasks done; drafts and polls blocked by TG-14) | 15 |
+| TG-11 | P2 | BUILD | A permanent `workspace_id` per chat (blocked by TG-12 and `bot_sanctuary` BS-33) | 15 |
+| TG-20 | P2 | BUILD | Retry a publish when RabbitMQ's host name cannot be found | 16 |
 
-**P3, optional or whenever convenient:** §1 retire `session_cleared`, roll back the `_push_task()` mapping on failure; §2 the unsignalled-reset behaviour; §3 name of the new whitelist variable, `coding_allowed` on other payload types; §5 Redis retry default; §7 concurrency load test; §11 other button purposes; §13 button label, wording, TTL, second press, `answerCallbackQuery`, a live look at the generic display; §14 captioned albums, edited media without a caption, removing the old caption code from the draft path; §15 a forget path for memory, the reset notice wording.
+P3 items are listed only in their own sections.
 
 ---
 
@@ -50,85 +55,41 @@ Tracks the design goals of `telegram_gateway`, the Telegram-facing service that 
 
 **Status:** 🟡 Ongoing
 
-**In short:** `SESSION_RESET_ALLOWED_CHAT_IDS` names the bot admins who may clear every session. It was first built as a self-service per-chat reset, which was wrong. An admin now sends `"${TELEGRAM_BOT_NAME} refresh yourself"`, the gateway asks `bot_sanctuary` with `session_clear_request`, `bot_sanctuary` answers with one `session_reset`, and the gateway then sweeps every chat. Both sides are implemented. Only the retirement of the `session_cleared` event remains.
+**What was done**
+- An administrator can clear every session by sending "<bot's name> refresh yourself".
 
-**Requirement (given directly by the user, authoritative)**
-- Only two paths may ever clear a session. The first is the admin command, which clears every session including the admin's own. The second is a scheduled reset owned by `bot_sanctuary`. The gateway has no authority to start one on a schedule. A first attempt placed it here and was fully reverted.
-- No chat can reset its own session on request.
-- `coding_allowed` is a separate privilege from reset admin. The same people hold both today, but the two lists are not structurally tied (section 3).
+**Behaviour**
+- The message must match the whole phrase, ignoring case and extra spaces, and come from a chat in `SESSION_RESET_ALLOWED_CHAT_IDS`. From anyone else it is treated as normal text.
+- The command is not recognised while a draft is waiting, or in a caption.
+- The gateway asks `bot_sanctuary`, which replies with one `session_reset`. The gateway then resets every chat, including the administrator's.
+- `bot_started` completes any reset that was still waiting.
 
-**Root cause of the original bug**
-- `_is_reset_allowed()` checked the requesting chat's own ID and `reset_session(chat_id)` only ever cleared that same chat. The whitelist pattern was copied from `TELEGRAM_ALLOWED_CHAT_IDS`, which answers "may this chat do X to itself", not "may this requester trigger a global action".
-- No function enumerated sessions at all. `database.py` had no `session:*` sweep.
+**Why**
+- You set the rule that only an administrator or `bot_sanctuary`'s own timer may clear sessions, and that no chat can reset only itself.
+- The gateway resets every chat itself because only it knows which chat owns which session.
+- `chat_id` is never sent to `bot_sanctuary`, so that service cannot identify users.
 
-**Closed**
-- 🟢 Part 0, enumeration: `get_all_session_chat_ids()` (`utils_redis/database.py`) scans every `session:<chat_id>` key. A reverse lookup `get_chat_id_for_session()` was added and then reverted, because no path needs `session_id` to `chat_id` resolution.
-- 🟢 Part 1, command detection (`gateway_inbound.py`, `_is_reset_command()` and `_handle_reset_command()`):
-  - Match is case-insensitive with whitespace normalised, and must equal the whole message.
-  - A whitelisted requester gets a real `task_id` minted (as for any message) and a `session_clear_request` pushed. A non-whitelisted or non-matching message falls through to `_push_task()` as ordinary text.
-  - Detection only runs on plain text with no draft pending. A draft's finalising text is never read as the command. This was an implementation assumption and was not reconfirmed.
-  - CCR-024 fixed: the configured phrase is normalised the same way as the incoming text, so stray whitespace in `TELEGRAM_BOT_NAME` can no longer disable the command silently.
-- 🟢 Part 2, outbound request: `{"task_id": <minted>, "type": "session_clear_request"}`. No `chat_id`, so `bot_sanctuary` stays chat-agnostic. `push_session_clear_request()` keeps `chat_id` only for its log lines.
-- 🟢 Part 3, `bot_sanctuary` side: accept publishes one `session_reset` carrying the same `task_id` immediately, and reject sends an `error`. Tracked in `bot_sanctuary/CODE_TODO.md` section 8.
-- 🟢 Part 4, sweep on receipt: `handle_session_reset_request(task_id)` first closes the triggering `task_id` through `get_task_mapping()` and `delete_task_mapping()` (the `session_reset` doubles as its `completed`). It then loops over every chat from `get_all_session_chat_ids()` and applies the existing `has_open_tasks()` decision per chat via `_defer_or_apply_reset()`.
-  - The sweep is idempotent, runs as a plain sequential loop (the chat count is small and bounded), and does not special-case the admin's own chat.
-  - Section 2's machinery needed no internal changes.
-- 🟢 `_is_reset_allowed()` removed outright. A `session_reset` always comes from `bot_sanctuary`, so there was nothing to re-verify, and the check was silently dropping crash-recovery resets for every non-admin chat.
-- 🟢 Part 5, `bot_started`: `resolve_pending_resets_on_bot_started()` resolves every pending entry directly through `_apply_session_reset()`, and also closes any lingering open poll first. There is no expiry check, because the restart is a fact, not a guess. It is dispatched from `process_message()` through `_handle_bot_started()`, ahead of the `task_id` gate. `_force_apply_session_reset()` and the ceiling sweep stay as defence in depth.
-- 🟢 Hardening (defensive, not a proven gap):
-  - `_defer_or_apply_reset()` clears a stale `pending_reset` before an immediate apply.
-  - `_handle_reset_command()` rolls back the minted task mapping when the push fails, so a dead `session_tasks` entry cannot defer later resets.
-- 🟢 CCR-023 fixed: `get_pending_reset()` returned `None` both for "no entry" and for an entry whose `task_id` was legitimately `None`, so natural completion silently fell back to the one-hour ceiling sweep. The sweep now stores a sentinel `SYSTEM_TRIGGERED_TASK_ID = "system_triggered"` for every non-triggering chat, so `None` always means "no entry". `database.py` needed no change.
-- 🟢 `README.md` and `CODE_SEQUENCE_DIAGRAM.md` (sections 8.0 and 8.8) updated.
-- 🟢 `session_cleared` payload no longer carries `chat_id` (`{"task_id": null, "session_id": ..., "type": "session_cleared"}`), restoring the identity-blind rule. `chat_id` is still a parameter for logging only.
-
-**Open**
-- 🔴 **P3 · BUILD** Retire `session_cleared` completely (the push here and `_handle_session_cleared()` on the other side). It is unblocked, because `SessionWorker.retire()` now tears down state proactively, but it has not been done.
-
-**Decided**
-- Rejected: `bot_sanctuary` enumerating every session and handing the gateway a target list. The gateway owns the chat and session mapping.
-- Rejected: one `session_reset` per session, and sending it after clearing finishes. There is exactly one per trigger, sent when the request is accepted. This decouples the two sides so they clear in parallel. `session_id` was dropped from the payload because it serves no purpose here.
-- Rejected: any `session_id` to `chat_id` resolution. The action is never scoped to one chat.
-- No cross-process recovery of a half-finished sweep. A crash loses `bot_sanctuary`'s in-memory state, and `bot_started` is the whole reconciliation.
-- Rejected for CCR-023: importing a private helper into `session_reset_handler.py`. A failed Redis read is treated as "not pending", which is fail-safe and backstopped by the ceiling sweep. This matches how every other Redis getter behaves.
-
-**Known limitations**
-- 🔴 **P3 · BUILD** `_push_task()` has the same unrolled-back mapping shape on its two failure branches. This is a separate, older risk and was not addressed.
-
-**Open Questions**
-- 🔴 **P3 · DECIDE** The name of the dedicated `coding_allowed` whitelist variable. Explicitly not to be addressed yet (section 3, where it blocks TG-09).
-
-**Technical notes:** the code is in `utils_session/session_reset_handler.py`, `utils_redis/database.py`, `utils_queue/message_handler.py` and `utils_telegram/gateway_inbound.py`.
+**Still open**
+- 🔴 **P3 · BUILD** Remove the `session_cleared` event from both services. `bot_sanctuary` already clears its own sessions during a global reset.
+- 🟢 **P3 · BUILD** Remove the task record when `_push_task()` fails. Done on 2026-12-30: if the message cannot be sent to RabbitMQ, `delete_task()` removes the task, which otherwise stayed open for 24 hours and could hold up a reset. If the delete also fails, it is logged and the task stays until it expires.
 
 ---
 
-## 2. Graceful `session_reset` (deferred reset, crash-resilient ack)
+## 2. Graceful `session_reset`
 
-**Status:** 🟡 Ongoing
+**Status:** 🟢 Closed
 
-**In short:** A reset waits until the chat's in-flight tasks finish instead of interrupting a poll or draft. The pending state is durable, survives a gateway crash, and is backstopped by a ceiling so it can never stick forever. Sections 0 to 8 are implemented. One UX question remains.
+**What was done**
+- A reset waits for a chat's open tasks to finish. The waiting reset is stored, so it survives a gateway restart.
 
-**Closed**
-- 🟢 All logic lives in `utils_session/session_reset_handler.py`. `database.py` keeps the raw Redis primitives (`set_pending_reset`, `get_pending_reset`, `clear_pending_reset`, `get_all_pending_resets`). `message_handler.py` is a thin delegate, and `initialise.py` calls `resync_pending_resets()` at startup.
-- 🟢 Deferral: if `session_tasks:<chat_id>` is non-empty the reset is stored as `pending_reset:<chat_id>` with a `created_at` timestamp. It has no TTL, because it must outlive an unbounded task. Nothing is sent to the chat while it waits. A repeat trigger overwrites the entry.
-- 🟢 Resolution: `resolve_pending_reset_if_ready(chat_id)` runs after `delete_task_mapping()` in `_handle_completed` and `_handle_error`.
-- 🟢 One place applies a reset, `_apply_session_reset(chat_id)`: stop the draft timer (CCR-012, still required because drafts have no `task_id`), `reset_session()` (now returns the cleared `session_id`), push `session_cleared`, then `send_reset_notice()`. The notice is sent for every chat cleared, not only the initiator.
-- 🟢 `RESET_NOTICE_MESSAGE` is a single module variable, filled in directly in the file. The function sends whatever it holds and does nothing, with a warning, while it is unset.
-- 🟢 Crash recovery: `resync_pending_resets()` runs after `close_orphaned_drafts()` and `close_orphaned_polls()`. It resolves only entries that are already resolvable. No `reset_pending` event exists.
-- 🟢 The section 8 gap (a task's `completed` or `error` never arriving) was closed by direction C, which combines two fixes:
-  - A: a poll that times out unanswered now pushes a `poll_timed_out` event (`_push_poll_timed_out()`), so the owning agent can decide.
-  - B: `PENDING_RESET_MAX_WAIT_SECONDS` plus `created_at` and a sweep thread (`PENDING_RESET_SWEEP_INTERVAL_SECONDS`, `start_pending_reset_ceiling_sweep()`), also folded into `resync_pending_resets()`. It is cause-agnostic, so it is the only fix for the orphaned or expired mapping cause.
-- 🟢 `stop_poll_for_reset()` was repurposed, not removed. `_force_apply_session_reset()` calls it as a guard against a ceiling configured shorter than `POLL_GLOBAL_CAP_SECONDS`.
+**Behaviour**
+- Nothing is sent to the chat while the reset waits. When the last task closes, the session is cleared and a notice is sent.
+- If a task never finishes, the reset is applied anyway after `PENDING_RESET_MAX_WAIT_SECONDS`.
+- An unanswered poll sends `poll_timed_out`, so `bot_sanctuary` can close its task.
 
-**Open**
-- 🔴 **P3 · DECIDE** The "unsignalled reset" behaviour. After a lull, a single reply can empty the queue and the reset and its notice then land straight behind it with no warning. This is the design behaving as specified, not a defect. Decide whether to accept it or add a short grace delay on the natural-empty path.
-
-**Decided**
-- A draft timeout is not a gap, because a draft never has a `task_id` until it is finalised.
-- Section 7 (the whitelist check inside `handle_session_reset_request()`) is superseded by section 1. `SESSION_RESET_ALLOWED_CHAT_IDS` is enforced at command detection, not here.
-- A silent log-only drop was the original behaviour for a non-whitelisted chat. It no longer applies.
-
-**Technical notes:** `config.py` defines `SESSION_RESET_ALLOWED_CHAT_IDS` as a comma-separated variable parsed into `set[int]`, with a matching `config_sample.ini` key.
+**Why**
+- Resetting at once would interrupt a poll or reply the user is still waiting for.
+- The time limit covers every possible cause of a stuck task, not only the known ones.
 
 ---
 
@@ -136,229 +97,179 @@ Tracks the design goals of `telegram_gateway`, the Telegram-facing service that 
 
 **Status:** 🟡 Ongoing
 
-**In short:** Every task payload built in `_push_task()` carries `coding_allowed`, which is `True` when the chat is whitelisted. It tags, it does not gate, so a non-whitelisted chat still gets a working conversation scoped to Chat only by `bot_sanctuary`. It currently reuses the reset-admin whitelist, which is wrong in principle.
+**What was done**
+- Each new task carries `coding_allowed`, showing whether the chat may use the coding features.
 
-**Closed**
-- 🟢 `coding_allowed: chat_id in settings.SESSION_RESET_ALLOWED_CHAT_IDS` is stamped on every payload from `_push_task()`. The field name replaced the placeholder `full_access`.
-- 🟢 No enforcement on this side. `bot_sanctuary` restricts the Calls, and the gateway only knows and stamps identity.
+**Behaviour**
+- The gateway only labels the task. `bot_sanctuary` enforces it, and a chat without permission still gets normal conversation.
+- The label uses the reset administrators' list, `SESSION_RESET_ALLOWED_CHAT_IDS`.
+- Poll answers, button presses and failed-delivery messages do not carry it, and `bot_sanctuary` treats a missing label as not allowed.
 
-**Open**
-- 🔴 **P2 · BUILD** [TG-09] A dedicated whitelist variable, decoupled from `SESSION_RESET_ALLOWED_CHAT_IDS`. Reusing it assumed a reset permission meant agent access, and section 1 showed that is a different privilege. Not implemented.
-- 🔴 **P3 · DECIDE** The field is only on `_push_task()` payloads. The poll-answer, poll-timed-out, `delivery_failed` and `gateway_alert` pushes do not carry it, because those call sites only resolve `task_id` to `session_id`. Extend it if `bot_sanctuary` needs it on every type.
+**Why**
+- The gateway knows who the user is, and `bot_sanctuary` knows what each Call can do, so each handles its own part.
 
-**Open Questions**
-- 🔴 **P3 · DECIDE** The new variable's name. Deferred by you ("not to be addressed now"), but TG-09 cannot start without it.
-
----
-
-## 4. Draft keep-alive button does not extend the timer
-
-**Status:** 🔴 Open
-
-**In short:** The "Give me a little while more" button (`continue_draft_timer()`, `image_draft_handler.py`) is documented as granting more time but only cuts the current cycle short. Pressing it can make the draft close sooner, which is the opposite of its purpose. The first fix implemented the wrong mechanic.
-
-**Requirement (given directly by the user, authoritative)**
-- Each cycle is 5 minutes (`DRAFT_CYCLE_SECONDS`): typing starts at 1 minute and the prompt with the continue button is sent at 3 minutes.
-- A press adds 5 minutes to the current required wait, as a running total: 5 becomes 10, then 15, and so on. It does not start a fresh cycle.
-- Hard ceiling of 55 minutes (`DRAFT_CLOSE_SECONDS`). No extension is granted beyond it.
-- When the extended wait elapses, the next 5-minute cycle begins and repeats the pattern. The final cycle has the same typing and prompt but no button. At its end the final message is sent and the draft is cleared.
-
-**Root cause**
-- `_draft_loop()` computes `total_cycles` once and never changes it. A press runs Python's `continue`, which jumps to the next iteration of the fixed loop. The loop reaches the next cycle whether or not the button was pressed, so a press only changes when.
-- The one cycle where more time would matter, the final one, is exactly the one with no button.
-- The module header, the docstring and `README.md` describe the mechanics accurately but were read as proof the feature worked. The documentation is internally inconsistent.
-
-**Closed**
-- ⚪ The first fix ("preserve the remaining wait, then proceed to an unmodified next cycle") is superseded. It made a press a no-op for non-final cycles. Its helper `_wait_full_duration()` is being reworked, not discarded.
-
-**Open**
-- 🔴 **P1 · BUILD** [TG-02] Rework to the confirmed mechanic inside the existing `_draft_loop()` and `_wait_full_duration()`. The user explicitly asked for no additional helper functions.
-- 🔴 **P1 · BUILD** [TG-02] `_wait_full_duration()` must report whether a stop signal ended the wait or the full duration elapsed. `_draft_loop()` must track the current cycle's required total, starting at `DRAFT_CYCLE_SECONDS`, adding one cycle per valid press, and capped at `DRAFT_CLOSE_SECONDS`.
-- 🔴 **P1 · DOC** [TG-02] Correct the `continue_draft_timer()` docstring, the `_draft_loop()` docstring, the module header and the `README.md` section on pending drafts, once the rework is done.
-- 🔴 **P2 · CHECK** [TG-08] The root-cause text above (the loop reaches the next cycle whether or not the button is pressed) no longer matches the code. `_draft_loop()` now closes an unanswered cycle, and `README.md` already says so. Confirm what the code does today, then correct this section before starting TG-02.
-
-**Technical notes:** `utils_telegram/utilities/image_draft_handler.py` (`continue_draft_timer()`, `_draft_loop()`, `_consume_continue()`) and `README.md`.
+**Still open**
+- 🔴 **P2 · DECIDE, BUILD** [TG-09] Give it a separate whitelist, because permission to reset is not permission to code. The setting's name is your decision, which you deferred.
+- 🔴 **P3 · DECIDE** Whether poll answers and button presses should also carry the label.
 
 ---
 
-## 5. Startup connection retry (RabbitMQ and Redis)
-
-**Status:** 🟢 Closed
-
-**In short:** The gateway used to crash if RabbitMQ or Redis was not up when it started. Startup now retries without limit and logs each attempt.
-
-**Closed**
-- 🟢 `initialise_rabbitmq_connection()` is a `while True` loop around the two single-attempt helpers. It catches `pika.exceptions.AMQPConnectionError`, logs a warning and sleeps. Other exceptions still propagate.
-- 🟢 `initialise_redis_connection()` was changed in place with the same warning-and-sleep pattern. `_client` is reset to `None` after a failed attempt.
-- 🟢 New settings `Q_CONNECT_RETRY_DELAY_SECONDS` and `REDIS_CONNECT_RETRY_DELAY_SECONDS`, both 5 seconds by default.
-- 🟢 Docstrings updated to describe the blocking behaviour instead of a `Raises` contract.
-
-**Decided**
-- The fix is scoped to the startup entry points only. The shared per-connection helpers are reused at runtime, where `queue_push_task()` deliberately relies on a bounded retry (`Q_PUSH_MAX_ATTEMPTS`) and `queue_consume_task()` has its own reconnect loop. Making the helpers block would have turned a bounded retry into a hang.
-- Accepted risk, the user's explicit call: the loops catch the whole `AMQPConnectionError` family and the whole `RedisError` hierarchy. A bad credential therefore also retries forever. Stability was preferred over fail-fast diagnostics, and every attempt is still logged.
-- CCR-022: `REDIS_FORCE_INFINITE_RETRY` was added later and defaults to `False`, which reintroduces single-attempt behaviour for Redis only. The docstring was corrected and the decision recorded. The user chose to keep `False` for now (2026-09-09). Redis is deliberately more conservative than RabbitMQ.
-
-**Open Questions**
-- 🔴 **P3 · DECIDE** Whether `REDIS_FORCE_INFINITE_RETRY` should default to `True`. Revisit if a slow Redis start is seen degrading the alert state, the orphan sweeps or the pending-reset resync.
-
----
-
-## 6. `gateway_recover` (Tier 2) and alert persistence
+## 4. Draft keep-alive button
 
 **Status:** 🟡 Ongoing
 
-**In short:** `gateway_alert` had no counterpart telling the backend the incident was over. The gateway now pushes `gateway_recover` once per incident, and the armed or disarmed state survives a restart. Neither has been exercised end to end.
+**What was done**
+- Media sent without a caption is held as a draft while the bot waits for instructions. A button lets the user ask for more time.
 
-**Closed**
-- 🟢 `_push_tier2_gateway_recover(status_code)` (`utils_queue/error_handling.py`) mirrors the alert payload (`task_id` and `session_id` null, `tier: 2`). Only `type` (`"gateway_recover"`) and `reason` (always `"recovered"`) differ. It returns `None`.
-- 🟢 It fires once per incident. `record_send_success()` captures whether `_alert_armed` was `False` before resetting it, and only that transition pushes the event.
-- 🟢 `record_send_success()` now takes `status_code`, and all 8 call sites in `gateway_outbound.py` pass `response.status_code`.
-- 🟢 The recovery log line sits in `record_send_success()`, so a recovery is always visible even if the push fails.
-- 🟢 CCR-019 fixed: `_alert_armed` was in memory, so the usual fix for a 401 or 404 (new token, restart) reset it and orphaned the recovery. The armed flag is now persisted in a Redis key `tier2_alert_armed` with no TTL.
-  - It is written only on an actual transition and loaded at startup by `load_tier2_alert_state()`, called after `initialise_redis_connection()`.
-  - `get_tier2_alert_armed()` defaults to armed on a missing key or a read failure.
-- 🟢 `README.md`, and `CODE_SEQUENCE_DIAGRAM.md` (sections 10.1 to 10.4 and the new 10.6), updated.
+**Behaviour**
+- Each cycle lasts 5 minutes. Typing shows from 1 minute and the prompt with the button arrives at 2 minutes.
+- Pressing the button lets the draft continue into another 5-minute cycle. Without a press it closes when the current cycle ends.
+- A draft lasts 55 minutes at most. The last cycle has no button.
 
-**Open**
-- 🔴 **P2 · CHECK** [TG-06] Check `type: "gateway_recover"` against what the backend consumer expects on `Q_CHANNEL_OUT`.
-- 🔴 **P2 · TEST** [TG-05] End-to-end test: force a 401 or an unreachable state, let a send succeed, and confirm one recovery fires. Repeat after killing the process mid-incident and restarting.
+**Why**
+- Telegram's file link is only guaranteed for one hour, so a draft must end before that.
 
-**Decided**
-- Only the armed flag is persisted. `_consecutive_failures` resetting on restart is accepted ("a restart is a fresh start at reassessing Telegram"). Persisting the counter too was rejected as scope creep.
-- `_push_tier2_gateway_recover()` logs its own push outcome, like every other push helper. This was not requested, so it can be trimmed.
+**Still open**
+- 🔴 **P2 · BUILD** [TG-02] Let each press add 5 minutes to the current wait (5, 10, 15 and so on, up to 55). Today only the first press in a cycle counts. You asked for no new helper functions. Update the comments and `README.md` afterwards.
 
 ---
 
-## 7. Concurrency fixes for Tier 2 publish and the publish channel
+## 5. Startup connection retry
 
 **Status:** 🟢 Closed
 
-**In short:** Two ordering and thread-safety gaps in the alert path were fixed by widening locks. Both were verified by code inspection and neither has been run under concurrent load.
+**What was done**
+- The gateway waits for Postgres and RabbitMQ at startup instead of crashing. Postgres was added on 2026-12-28.
 
-**Closed**
-- 🟢 CCR-020 (Medium): the alert or recovery publish, and its Redis persist, ran after `_lock` was released, so two racing threads could publish out of order. `_lock` now covers the persist and publish inside the transition branches only. Non-transitioning calls still hold it only for the cheap variable update.
-- 🟢 CCR-021 (High): the shared pika publish channel was used by many threads with no lock around `queue_declare()` and `basic_publish()`. `_lock_publish` now wraps the whole retry loop in `queue_push_task()`. It is an `RLock`, so the lazy reconnect nests safely. The module header was corrected, because it had claimed publish was confined to the caller's thread.
+**Behaviour**
+- Postgres and RabbitMQ are retried every 5 seconds without a limit, and each attempt is logged. A stop request ends the wait. A host name that cannot be found is retried too. Redis is tried once unless `REDIS_FORCE_INFINITE_RETRY` is on.
+- A wrong password is also retried forever.
 
-**Decided**
-- A second dedicated `_publish_lock` was tried first for CCR-020 and rejected. After `_lock` is released, the order in which threads reach a second lock is scheduler-dependent, so reordering stayed possible. The decision and the publish must be one critical section under the same lock.
-- Accepted cost, the user's call: a transitioning call can hold `_lock` for the full publish (about 30 seconds if RabbitMQ is also down), blocking other threads' success and failure bookkeeping. This only happens when the system is already broadly degraded.
-- Rejected: a sequence number or timestamp in the payload. It would only make reordering detectable and needs a consumer change outside this repository.
-- Rejected: per-thread publish connections. The application spawns many short-lived threads, so this would cause connection churn.
-- `_lock_consume` needs no equivalent. Consume calls are confined to one thread, and `stop_queue_consumer()` already uses `add_callback_threadsafe()`.
-- Lock ordering is one-directional (`error_handling._lock` then `_lock_publish`), so there is no deadlock. The worst-case latency compounds but stays bounded.
-
-**Known limitations**
-- Concurrent `queue_push_task()` callers fully serialise, including through each other's retry sleeps, so a caller can wait up to about 30 seconds when RabbitMQ is unreachable.
+**Why**
+- You preferred stability over stopping early, since containers may start in any order.
+- Only startup waits forever. Later publish attempts stay limited so that a message handler cannot hang.
 
 ---
 
-## 8. Redis retry on every primitive
-
-**Status:** 🟢 Closed
-
-**In short:** `_redis_write()` and `_redis_read()` had no retry, unlike `_redis_delete()`, and ten raw calls bypassed all three. Every Redis path now retries or guards, with no signature changes.
-
-**Closed**
-- 🟢 `_redis_write()` and `_redis_read()` retry up to `REDIS_TASK_MAX_ATTEMPTS` with `REDIS_TASK_RETRY_DELAY`, mirroring `_redis_delete()`. Callers that already used them gained retry with no change.
-- 🟢 `get_task_mapping()`, `get_chat_draft()` and `get_poll_mapping()` lost their own duplicate retry loops.
-- 🟢 `create_task_mapping()` lost its retry-and-regenerate loop entirely and makes one attempt. A first fix only removed the sleep, which was still retrying on any `False`. A `uuid4` collision is about 1 in 2^122.
-- 🟢 New retrying primitives `_redis_sadd()`, `_redis_srem()` and `_redis_smembers()` cover the High and Medium raw calls:
-  - High: the `session_tasks` index write in `create_task_mapping()` (a failure could let a reset apply while a task is open) and the read in `reset_session()`.
-  - Medium: `delete_task_mapping()`, `create_poll_mapping()` and `get_session_poll_ids()`.
-- 🟢 Low-risk raw calls (`delete_poll_mapping()`, `has_open_tasks()`, the three `scan_iter` sweeps) got a `_redis_ping()` pre-check. A failed ping falls back to each function's existing failure value. No return type changed. Two earlier intermediate designs, `_redis_ping()` returning the exception and each caller building its own exception, were rejected.
-
-**Known limitations**
-- A genuine outage logs an accurate `ERROR` from `_redis_read()` and then a slightly misleading `WARNING` "expired or unknown" from `get_task_mapping()`. Cosmetic.
-- `get_all_pending_resets()`'s raw `client.get()` inside its scan loop is covered by the up-front ping but has no retry of its own.
-
----
-
-## 9. Timezone awareness and central time retrieval
-
-**Status:** 🟢 Closed
-
-**In short:** Logging and wall-clock timing follow the `TZ` environment variable, and every direct time retrieval goes through two shared helpers. This was done together with `bot_sanctuary` (its section 9).
-
-**Closed**
-- 🟢 `config.py`: `TZ` and `get_env_timezone()` (silent fallback to `"UTC"`). The plain `TZ` name was kept because the container's OS layer expects it.
-- 🟢 `logging_setup.py`: the shared `Formatter.converter` uses `settings.TZ`, covering both the console and file handlers.
-- 🟢 `tzdata` added to `requirements.txt`, because `python:3.12.4-slim` has no guaranteed system zone database.
-- 🟢 Root `config_sample.ini` and `config.ini` gained `CHATBOT_TZ="Asia/Singapore"`, and `compose.dev.yml` sets both services' `TZ` from it. It is not in the masked variable list, because it has one reasonable universal default.
-- 🟢 `utilities/utilities.py`: `application_time()` returns the current time in `settings.TZ`, and `application_time_diff(reference)` returns elapsed seconds against a stored epoch. `set_pending_reset()` and `_is_pending_reset_expired()` were migrated. `time.sleep()` calls and the logging converter were deliberately left alone.
-- 🟢 CCR-025 (Medium) fixed: `get_env_timezone()` only caught `ZoneInfoNotFoundError`. `ValueError` (absolute or `..` keys) and `IsADirectoryError` (for example `TZ=America`) would have crashed the process at import. It now catches `(ZoneInfoNotFoundError, ValueError, OSError)`. The same fix was applied to `bot_sanctuary`.
-- 🟢 `README.md` has a new "Timezone" section.
-
----
-
-## 10. Markdown to Telegram HTML conversion
+## 6. `gateway_recover` and alert persistence
 
 **Status:** 🟡 Ongoing
 
-**In short:** The persona writes `**bold**`, which Telegram's Markdown modes show as literal asterisks. A server-side converter now turns the constructs the persona actually produces into Telegram HTML, leaving the persona text untouched. It has not been exercised live.
+**What was done**
+- The gateway reports when Telegram works again after an alert. The alert state is saved, so it survives a restart.
 
-**Closed**
-- 🟢 New `utils_telegram/utilities/markdown_converter.py` with one public function, `to_telegram_html(text)`. It uses a fixed, ordered set of `re` substitutions and adds no dependency.
-- 🟢 `parse_mode` switched from `"Markdown"` to `"HTML"` (`_TEXT_PARSE_MODE`). HTML only needs `&`, `<` and `>` escaped, and every substitution emits a balanced pair.
-- 🟢 Order matters and is safety-critical:
-  - Escape the whole text once, first.
-  - Pull code spans out into placeholders before any formatting runs, then restore them.
-  - Convert headers to a bold line, then bullets to `•`, then `**bold**` before `*bold*`, then `_italic_`, guarded so snake_case identifiers are not mangled.
-- 🟢 Nesting fix (2026-09-15): the capture groups changed from `(.+?)` to `([^<\n]+?)`. Interleaved emphasis such as `**bold and _italic** text_` produced overlapping tags that Telegram rejects with a 400. Matches now stop at an already inserted tag and at a line break.
-- 🟢 Scope is `_handle_text()` only. Button labels are plain text and are not converted. `gateway_outbound.py` and `button_prompt_handler.py` needed no change.
+**Behaviour**
+- One `gateway_alert` and one `gateway_recover` are sent per incident. `bot_sanctuary` handles both types (checked 2026-12-28).
+- The count of consecutive failures starts again after a restart.
 
-**Open**
-- 🔴 **P2 · TEST** [TG-04] Verification on a real bot: resend a web-search synthesis, test `**bold**`, `*bold*` and literal `<` and `&`, and confirm only `_handle_text()` call sites changed.
+**Why**
+- The usual fix for a bad token is a restart, which used to erase the alert state and lose the recovery message.
+- A restart is treated as a fresh look at Telegram, so the failure count is not saved.
 
-**Decided**
-- Only the constructs the persona produces are handled. `<u>`, `<s>`, `<tg-spoiler>` and `<blockquote>` are not.
-- Skipped on the user's instruction, to preserve the persona: rewording `chat.json` to hand-write Telegram syntax, and tightening reply length. Revisit only if server-side conversion alone proves insufficient.
+**Still open**
+- 🔴 **P2 · TEST** [TG-05] Force an alert, let a message succeed, and confirm one recovery. Repeat with a restart in between.
 
 ---
 
-## 11. Button press with an unwired `purpose`
+## 7. Alert ordering and publish-channel safety
 
 **Status:** 🟢 Closed
 
-**In short:** The persona can attach buttons with any `purpose`, but only `draft_continue` was wired, so a press such as `select_shoe` was validated and then silently dropped. A press now routes back onto the same `task_id` the buttoned message was sent against.
+**What was done**
+- Locks now cover sending alert and recovery events, and every use of the shared publish channel (CCR-020, CCR-021).
 
-**Evidence:** the live log (2026-09-16, chat 543086109) showed a valid callback for `select_shoe` hitting the deliberate no-op branch with no response, while later taps were correctly rejected as consumed or expired.
+**Behaviour**
+- Alert and recovery events cannot be sent in the wrong order. Threads publish one at a time.
+- If RabbitMQ is down, a thread may wait about 30 seconds for its turn.
 
-**Closed**
-- 🟢 `register_bot_button()` takes a `task_id` and stores it in `_registered_callbacks[token]`. `validate_bot_callback()` returns `{"purpose", "payload", "task_id"}`. `_build_button_rows()` threads the `task_id` through.
-- 🟢 `_push_button_press()` (`gateway_inbound.py`) mirrors `_push_poll_answer()`. It pushes a payload carrying `button_press: {"purpose", "payload"}` against the original `task_id`, for any purpose other than `draft_continue`. No new task is minted.
-- 🟢 The consumer side (`_extract_item_text()` in `bot_sanctuary`) landed the same day, so the press now reaches the persona (`bot_sanctuary/CODE_TODO.md` section 12).
-
-**Decided**
-- Rejected: hardcoding `select_shoe` as a second purpose, because the persona can invent any purpose at any time.
-- Rejected: minting a new `task_id` for a press. The existing one is already held open by `bot_sanctuary`.
-- Declined by the user: `answerCallbackQuery`, which dismisses the client-side spinner. It is purely cosmetic. Reopening needs a fresh request.
-
-**Open Questions**
-- 🔴 **P3 · DECIDE** Whether any purpose besides `select_shoe` and `draft_continue` is expected, which only affects how the folded-in prompt wording is phrased. Non-blocking.
+**Why**
+- The decision and the message must share one lock. A second lock was tried and could still reorder them.
+- A connection per thread was rejected, because the gateway starts many short-lived threads.
 
 ---
 
-## 12. `delivery_failed` retry versus `completed`, and message length
+## 8. Redis retry
+
+**Status:** 🟢 Closed
+
+**What was done**
+- Redis reads, writes and set operations retry on failure. Scans check the connection first.
+
+**Behaviour**
+- A short Redis outage no longer loses a task or lets a reset run while a task is open. After the last retry, each function returns its normal failure value.
+
+**Why**
+- Some operations retried and others did not, so an outage caused inconsistent results.
+- The same guarantees must be kept when this moves to Postgres (section 15).
+
+---
+
+## 9. Timezone and central time
+
+**Status:** 🟢 Closed
+
+**What was done**
+- Logs and stored times use the shared `TZ` setting, through one clock helper in `utilities.py`.
+
+**Behaviour**
+- Both services use the same zone (`Asia/Singapore` in the sample configuration). An invalid value falls back to UTC (CCR-025).
+
+**Why**
+- One source of time prevents parts of the application from disagreeing, and a typing mistake should not stop the gateway.
+
+---
+
+## 10. Markdown to Telegram HTML
 
 **Status:** 🟡 Ongoing
 
-**In short:** A long reply with no buttons was rejected by Telegram with a 400, and the retry that `bot_sanctuary` was asked to make was then dropped because the `completed` marker had already deleted the task mapping. Both causes are fixed. One narrower length gap remains.
+**What was done**
+- `markdown_converter.py` turns the persona's Markdown into Telegram HTML.
 
-**Evidence:** both logs, 2026-09-16 09:17 to 09:18, `task_id=9478f79c8fd74cdbb6dd71aa1f0ec650`. The gateway sent a long plain reply, got a 400 and pushed `delivery_failed`. It then processed the queued `completed` and deleted the mapping. `bot_sanctuary` ran a third Claude turn and republished, and both messages were dropped with "No task mapping found". The user got nothing, and three Claude calls were spent (about 107,800 cached read tokens combined).
+**Behaviour**
+- Headings, bullets, bold, italic and code are converted in text replies. Unmatched symbols stay as plain characters. Captions and button labels are not converted.
 
-**Closed**
-- 🟢 Fix (a), length: `_split_for_telegram()` and `_split_oversized_line()` (`message_handler.py`) split the raw text before conversion, then convert each chunk. Splitting before conversion keeps a delimiter cut in half as a literal character, never an unbalanced tag. Lines are packed as full as possible, and an over-long line is bisected recursively. `_handle_text()` sends every chunk in order and reports Tier 1 on the first rejected chunk.
-- 🟢 Fix (b), the race: `push_tier1_delivery_failed()` sets a `pending_retry:<task_id>` marker (TTL `REDIS_TASK_MAPPING_TTL_SECONDS`) after a successful push. `_handle_completed()` calls `pop_pending_retry()` before `delete_task_mapping()`. If a retry is outstanding the mapping is kept alive, and the retry's own `completed` deletes it.
-- 🟢 The retry's content depends on `bot_sanctuary` recognising a `delivery_failed` payload (`bot_sanctuary/CODE_TODO.md` section 12), which landed the same day.
+**Why**
+- Telegram's own Markdown modes showed `**bold**` as literal asterisks.
+- Converting in code is reliable and leaves the persona unchanged, which you asked for.
 
-**Open**
-- 🔴 **P2 · BUILD** [TG-03] `_send_media_with_caption()`'s overflow `remainder` has no length check and its result is not reported as Tier 1. No media call ever sets `parse_mode`, so there is no tag to cut, and the risk is purely length. The scoping is complete and the guard is not written. It would likely reuse `_split_for_telegram()`.
+**Still open**
+- 🔴 **P2 · TEST** [TG-04] Send `**bold**`, `*bold*`, `<` and `&` through a live bot.
 
-**Decided**
-- `_handle_error()` is deliberately not given the same treatment. An `error` means `bot_sanctuary` hit a blocking failure with no corrective retry coming.
-- Rejected (b1): `bot_sanctuary` minting a fresh `task_id` for the retry. It never mints task IDs, because `create_task_mapping()` only runs in `gateway_inbound.py`. Rejected (b2) as first drafted: new tracking state on the gateway. The `pending_retry` marker is the simpler outcome.
-- Dropped before implementation: a fallback `restore_task_mapping()`. The consumer runs on a single thread with no prefetch, so each message finishes before the next is dequeued and the race it guarded against cannot occur.
-- Fix (a) alone would have prevented this incident. Fix (b) covers every other Tier 1 rejection reason.
+---
+
+## 11. Button presses
+
+**Status:** 🟢 Closed
+
+**What was done**
+- A press on any button created by the bot now reaches `bot_sanctuary`. Previously only the draft button worked and other presses were ignored.
+
+**Behaviour**
+- The press is sent under the original message's task. Each button works once.
+
+**Why**
+- The persona can invent any button purpose, so none are hard-coded.
+- The original task is still open, so a new one is not needed.
+
+---
+
+## 12. Failed-delivery retry and message length
+
+**Status:** 🟡 Ongoing
+
+**What was done**
+- Long replies are split into several messages. A task stays open while `bot_sanctuary` corrects a rejected reply.
+
+**Behaviour**
+- Text is split before formatting, so formatting is never cut in half. If one part is rejected, `bot_sanctuary` is told why and can try again.
+- An `error` message closes its task straight away, because no correction will follow.
+
+**Why**
+- On 2026-09-16 a long reply was rejected, and its corrected version was dropped because the task had already been closed. The user received nothing after three Claude calls.
+
+**Still open**
+- 🔴 **P2 · BUILD** [TG-03] Add a length check to the message that carries the rest of an over-long caption.
 
 ---
 
@@ -366,102 +277,363 @@ Tracks the design goals of `telegram_gateway`, the Telegram-facing service that 
 
 **Status:** 🔴 Open
 
-**In short:** `bot_sanctuary` now reports a depleted provider balance or quota as `{"type": "error", "error_type": "billing_exhausted", "message": ...}`. The gateway has no special handling, so the user sees the generic "having difficulty managing a problem" wording with a fixed English message and no button. A bespoke message and a button whose click starts the typing indicator were requested. Nothing is implemented here.
-
-**Context**
-- `_handle_error()` special-cases only `token_exhausted`, the "taking a nap" message with a countdown, modelled on a known wait of about 5 hours. A depleted balance has no known end time, so reusing it would promise a recovery nobody can guarantee. That is why a separate type exists.
-- The `bot_sanctuary` half is done (`bot_sanctuary/CODE_TODO.md` section 17).
+**Behaviour today**
+- `bot_sanctuary` reports an exhausted balance as `billing_exhausted`. The gateway shows its general error wording, with no button.
 
 **Decided**
-- The error type is `billing_exhausted`. It is fixed, agreed and already emitted.
-- Add a branch in `_handle_error()` with persona-style wording, sending through `send_message_with_buttons()` with one button registered through `register_bot_button()` under a new purpose.
-- "Polling click" is read as the existing update polling receiving the button's `callback_query`, not a Telegram poll (`sendPoll`). The click starts the indicator through `typing_indicator.py::start_typing()`.
+- Use a message in the persona's voice, with one button that starts the typing indicator.
 
-**Constraints found while planning**
-- `_handle_error()` calls `delete_task_mapping()` right after sending. A press routed through `_push_button_press()` would therefore be pushed against a deleted mapping and dropped, the same failure section 11 fixed. The click must be handled locally like `draft_continue`, unless the handler mints a new task.
-- `start_typing()` is keyed by `task_id` and stops on that task's `completed` or `error`, or on its randomised ping cap, so for a finished task only the cap stops it.
+**Why**
+- The existing "taking a nap" message promises a recovery in a few hours, and an empty balance has no known end.
+- The task is closed when the error is sent, so the button must be handled inside the gateway, like the draft button.
 
-**Open Questions**
-- 🔴 **P2 · DECIDE** [TG-07] What the click should actually do after starting typing. This is the main unresolved decision. Options: show typing and nothing else (looks like a hang), or re-submit the user's last message as a new task. The second needs the original text, which the gateway is not known to retain (not verified), plus a fresh `create_task_mapping()`.
-- 🔴 **P2 · CHECK** [TG-07] Confirm that "polling click" means the existing update polling.
-- 🔴 **P3 · DECIDE** Whether a second press, or a press while the balance is still empty, needs handling. The retry would just produce another `billing_exhausted`.
-- 🔴 **P3 · DECIDE** The button label and the message wording, in the persona.
-- 🔴 **P3 · DECIDE** Whether to call `answerCallbackQuery` for this button. It was declined elsewhere as cosmetic, but here the click has a visible effect.
-- 🔴 **P3 · DECIDE** Whether the button's TTL should be longer, since a billing outage can last hours or days.
-
-**Follow-up Work**
-- 🔴 **P2 · DECIDE** [TG-07] Decide the click behaviour first, because the rest depends on it.
-- 🔴 **P2 · BUILD** [TG-10] Implement the `_handle_error()` branch, the button and its local click handler, after TG-07.
-- 🔴 **P2 · DOC** [TG-10] Document `billing_exhausted` in `README.md` beside `token_exhausted`.
-- 🔴 **P3 · TEST** Not verified against a live bot: how the generic branch currently displays it.
-
-**Technical notes:** `utils_queue/message_handler.py` (`_handle_error()`), `button_prompt_handler.py`, `gateway_inbound.py` (`_handle_update()`), `typing_indicator.py`.
+**Still open**
+- 🔴 **P2 · DECIDE** [TG-07] What happens after typing starts. Showing typing alone would look stuck. Sending the last message again needs its text, which the gateway is not known to keep.
+- 🔴 **P2 · BUILD, DOC** [TG-10] Build the message and button after TG-07, and document the error type.
+- 🔴 **P3 · DECIDE** The wording, the button label, how long the button works, and what a second press does.
 
 ---
 
-## 14. Captioned media accepted as input, not a draft
+## 14. Captioned media sent straight away
 
 **Status:** 🟡 Ongoing
 
-**In short:** A captioned image, video or file used to be staged as a pending draft and only became a task when a follow-up text arrived (or was lost when the draft timed out). Media with a non-blank caption is now a complete input: it is pushed as a task immediately, with the caption as the text. Captionless media keeps the draft flow. Planned and implemented 2026-10-06, not yet run.
+**What was done**
+- An image, video or file with a caption is now sent to `bot_sanctuary` immediately, with the caption as the instruction.
 
-**Closed**
-- 🟢 `gateway_inbound.py::_handle_update()`: a new branch ahead of the draft branch handles media whose caption is non-blank after `.strip()`. It resolves the URL and calls `_push_task()` with the stripped caption and the matching `<type>_url`. No draft or timer is created.
-- 🟢 Pending draft plus captioned item: the new branch runs before `get_chat_draft()`, so the captioned item is its own task and the pending draft stays pending. The "still curious" reply is now only reachable for captionless media (the user's choice, recorded as keeping that path as unreachable-for-captions code).
-- 🟢 Edited captions: an `edited_message` carrying a caption is ignored and logged.
-- 🟢 Whitespace-only caption counts as no caption, in both the new branch and the draft branch (`caption` is stripped before `create_chat_draft()`).
-- 🟢 Albums are unchanged (still the "resend one at a time" reply, checked first).
-- 🟢 Draft finalisation keeps its caption-joining branch for drafts created before this change.
-- 🟢 Updated: the `gateway_inbound.py` header notes, `README.md` (pending drafts section and design bullet) and `CODE_SEQUENCE_DIAGRAM.md` section 4.1 to 4.3.
+**Behaviour**
+- Media without a caption, or with only spaces, is still held as a draft (section 4). An existing draft is not affected by new captioned media.
+- Edited captions are ignored. Albums are refused, with a request to send items one at a time.
+- `bot_sanctuary` uses the caption but cannot see the media yet (`bot_sanctuary/CODE_TODO.md` section 19).
 
-**Context**
-- The current behaviour is in `gateway_inbound.py::_handle_update()`: `create_chat_draft(..., caption, bool(caption))` and `start_draft_timer()`, then the follow-up text is joined as `"<caption> <follow-up>"` and pushed through `_push_task()`.
-- The caption is already stored on the draft and already forms the start of the final text, so the data needed is all in hand at the point the media arrives.
+**Why**
+- A caption is already a complete instruction. Waiting for another message was unnecessary, and the request was lost if the draft expired.
 
-**Decided (plan)**
-- In the media branch, a non-empty caption (after `.strip()`) skips the draft entirely: resolve the file URL with `_resolve_file_url()`, then call `_push_task(chat_id, user_id, caption, **{_MEDIA_FIELD_NAMES[media_type]: url})`. No draft, no timer.
-- The existing failure replies are reused unchanged: the "had trouble receiving that" reply when the URL cannot be resolved, and `_push_task()`'s own apology messages.
-- A captionless item keeps the current draft flow, including the draft timer and the "still curious" reply.
-- Draft finalisation keeps its caption-joining branch (`has_caption`). A draft created before deployment can still hold a caption, and Redis holds it until it expires, so removing the branch would change those in-flight drafts. New drafts will always have `has_caption=False`.
-- No change to the outbound queue payload shape, `coding_allowed`, or typing (`_push_task()` starts it after a successful push).
-
-**Open Questions**
-- 🔴 **P3 · DECIDE** Albums (`media_group_id`): a caption on one album item is still unusable. Left unchanged by decision, and not requested.
-- 🔴 **P3 · DECIDE** Edited media without a caption still creates a draft as before. Only edited captions are ignored.
-
-**Dependencies and risks**
-- `bot_sanctuary` does not read `image_url`, `video_url` or `file_url` yet (`bot_sanctuary/CODE_TODO.md` section 12, open). The caption text will reach the persona and the media will not, exactly as it does for a finalised draft today. This is not a regression, but the requirement's value depends on that follow-up.
-- A caption can be up to 1024 characters (`TELEGRAM_CAPTION_MAX_LENGTH`), so a caption alone can already be a long instruction. No length handling is needed on the inbound side.
-- Two quick captioned items in a row now produce two tasks instead of one draft plus a "still curious" reply. `bot_sanctuary` coalesces queued messages, but only `text` is merged, so one media URL could be unread (same root cause as above).
-- The caption is not checked against the reset command. This matches the existing rule that the command is only read from plain text.
-
-**Follow-up Work**
-- ➜ Section 4's draft timer rework (TG-02) is unaffected and stays open.
-- 🔴 **P1 · TEST** [TG-01] Test (not run): send a captioned image, video and file and confirm one task with the caption as `text` and the matching URL field. Then send a captionless one and confirm the draft flow is unchanged. Then cover the pending-draft, edited-caption and unresolvable-file cases.
-- 🔴 **P3 · BUILD** Deferred, optional: drop the now-unused caption handling from the draft code once no old draft can exist.
-
-**Technical notes:** `utils_telegram/gateway_inbound.py` (`_handle_update()`, `_extract_media()`), `utils_redis/database.py` (`create_chat_draft()`), `README.md`, `CODE_SEQUENCE_DIAGRAM.md`.
+**Still open**
+- 🔴 **P1 · TEST** [TG-01] Not yet run. Test captioned and captionless media, a caption of only spaces, an edited caption, and captioned media sent while a draft is waiting.
+- 🔴 **P3 · BUILD** Remove the old caption handling from the draft code.
 
 ---
 
-## 15. Stable `memory_id` for long-term memory
+## 15. Postgres and `workspace_id`
 
-**Status:** 🔴 Open
+**Status:** 🟡 Ongoing
 
-**In short:** Requested 2026-11-09 as the gateway half of `bot_sanctuary/CODE_TODO.md` section 20. `bot_sanctuary` needs a key per chat that survives a session reset, so it can keep a long-term memory. `session_id` cannot serve, because `reset_session()` deletes it by design, and `chat_id` cannot be sent, because the orchestrator is identity-blind. Planned, not built.
+**In short:** This is the gateway half of the direction you set on 2026-12-28 (`bot_sanctuary/CODE_TODO.md` section 20). It replaces the earlier `memory_id` plan. The gateway connects to Postgres at startup with the login it shares with `bot_sanctuary` (`utils_postgres/database.py`), but stores nothing there yet. On 2026-12-29 you decided that Postgres is the source of truth and that state must survive a crash, so the 6 tables and the 9 key behaviours can be built. The queue adapter is done. `workspace_id` still waits for BS-33.
 
-**Decided (plan, pending `bot_sanctuary` BS-33 approval)**
-- A new Redis key `memory:<chat_id>` holds an opaque `uuid4().hex` `memory_id` with no TTL, created lazily the same way `_get_or_create_session()` creates `session:<chat_id>` (`nx=True`, re-read on a lost race).
-- `reset_session()` does not touch it, because a session reset clears short-term state only. Redis already persists it through AOF (`compose.dev.yml`).
-- `memory_id` is added beside `session_id` on every payload that already carries one, at the same five call sites that call `generate_session()`: `gateway_inbound.py` (two), `poll_response_handler.py` (two) and `error_handling.py::push_tier1_delivery_failed()`. The `task_id` path resolves `chat_id` from the task mapping first, as `generate_session(task_id=...)` does.
-- A missing `memory_id` is harmless on the other side, so this can ship before or after `bot_sanctuary`.
+**Behaviour today**
+- Sessions, tasks, polls, drafts, waiting resets and alert state are stored in Redis.
+- `session_id` is the only identifier sent to `bot_sanctuary`, and it changes on every reset.
 
-**Open**
-- 🔴 **P2 · BUILD** [TG-11] Add `get_or_create_memory_id(chat_id=None, task_id=None)` to `utils_redis/database.py` and the `memory_id` field at the five call sites above. Update the payload sections of `README.md` and `CODE_SEQUENCE_DIAGRAM.md`. Blocked by `bot_sanctuary` BS-33.
-- 🔴 **P3 · DECIDE** A forget path. Memory has no expiry, so a user or admin needs a way to erase it: delete `memory:<chat_id>` and push a new `memory_clear` event carrying the old `memory_id`, so `bot_sanctuary` deletes the file. Open: the command phrase, and whether it is whitelisted like `SESSION_RESET_ALLOWED_CHAT_IDS` or open to every user for their own chat.
-- 🔴 **P3 · DECIDE** Whether `RESET_NOTICE_MESSAGE` ("let's start fresh") should change once memory exists, since the bot will no longer forget the user after a reset.
+**Proposed behaviour**
+- The same state is stored in Postgres, with expiry times kept as a column and cleaned up regularly. A change counts as saved only once Postgres has committed it.
+- Every message that carries `session_id` also carries a permanent, opaque `workspace_id`, which a reset does not change.
 
-**Context**
-- No other gateway change is needed for `bot_sanctuary`'s restart fixes (its BS-34 to BS-36). `session:<chat_id>` already survives a gateway or Redis restart, and `bot_started` only resolves resets that were already pending. Once BS-36 lands, crash recovery on the other side stops sending a broad `session_reset`, so a crash will no longer reset every chat here.
+**Why**
+- Notes, memory and images must outlast a reset, so they need an identifier that never changes.
+- An opaque identifier keeps Telegram chat IDs inside the gateway.
+- One source of truth avoids a crash leaving two stores that disagree. Keeping short-lived state in Redis was considered on 2026-12-29, because most of it is disposable, and was not chosen.
 
-**Technical notes:** `utils_redis/database.py` (`_get_or_create_session()`, `generate_session()`, `reset_session()`), `utils_telegram/gateway_inbound.py`, `utils_telegram/utilities/poll_response_handler.py`, `utils_queue/error_handling.py`, `README.md`, `CODE_SEQUENCE_DIAGRAM.md`.
+**Plan: the steps you set on 2026-12-29**
+
+Steps 1, 2 and 3 are the gateway's and are listed below. Steps 1, 4 and 5 are `bot_sanctuary`'s and are listed in `bot_sanctuary/CODE_TODO.md` section 20. Each step and smaller step has its own status, so progress can be marked one at a time. Step 6, the switch-over, covers both services and is in the same place as steps 4 and 5.
+
+**Step 1: queue adapter for Postgres (TG-13)**
+
+🟢 Completed on 2026-12-29. All queries go through `request_postgres_connection()`. When 20 connections are in use, further requests enter the queue without any extra code in the caller. The reasons behind the design are in `bot_sanctuary/CODE_TODO.md` section 20, and the gateway has its own copy.
+
+- 🟢 **Step 1.1** Settings in `config.py`.
+  - 🟢 1.1.1 The limit is 20 connections (`DB_POOL_MAX_CONN`), raised from 5.
+  - 🟢 1.1.2 Five connections stay open (`DB_POOL_MIN_CONN`), raised from 1, because psycopg2 closes every returned connection above that number.
+  - 🟢 1.1.3 Up to 5 dead connections are replaced per request (`DB_POOL_MAX_RETRY`), raised from 3. After a Postgres restart, all 5 open ones are dead.
+  - 🟢 1.1.4 New settings for the longest wait (`DB_QUEUE_TIMEOUT_SECONDS`, 30) and the time to finish at shutdown (`DB_QUEUE_DRAIN_SECONDS`, 5).
+- 🟢 **Step 1.2** `request_postgres_connection()` in `utils_postgres/database.py`, used in a `with` block. It commits when the block completes, rolls back if it raises, and always returns the connection.
+- 🟢 **Step 1.3** The queue for a full pool.
+  - 🟢 1.3.1 A request takes a free connection, or waits in arrival order without any code in the caller.
+  - 🟢 1.3.2 A finished request hands its place directly to the first one waiting, so no thread is needed to consume the queue.
+  - 🟢 1.3.3 The start of a wait and its length are logged.
+- 🟢 **Step 1.4** One `with` block is one transaction, so several statements succeed or fail together.
+- 🟢 **Step 1.5** The connection check and release are internal to the file, so nothing can bypass the queue.
+- 🟢 **Step 1.6** A request leaves the queue after 30 seconds with an `OperationalError`, or when its wait is interrupted.
+- 🟢 **Step 1.7** At shutdown, new requests are refused and current ones get 5 seconds. Those still waiting are then cleared with an error.
+- 🟢 **Step 1.8** Retry after a connection error, as you asked on 2026-12-30. `retry_on_connection_error()` in `utils_postgres/database.py` is a decorator on every function in `user_task.py` and `user_session.py`.
+  - 🟢 1.8.1 Up to 3 attempts in total (`DB_QUERY_MAX_ATTEMPTS`), 1 second apart (`DB_QUERY_RETRY_DELAY_SECONDS`). The last failure is raised as `OperationalError`.
+  - 🟢 1.8.2 Both `OperationalError` and `InterfaceError` are retried. A timeout or refusal by the queue raises `PostgresQueueError` and is not retried. Any other error is raised at once.
+  - 🟢 1.8.3 It is a decorator because `request_postgres_connection()` cannot run the caller's `with` block a second time.
+
+**Step 1: points to note**
+- **Never ask for a second connection inside a `with` block.** If 20 did, each would wait for the others, so the second request raises a `RuntimeError`.
+- **Take the lock per chat before asking for a connection, never while holding one.** Otherwise a connection holder and a lock holder can wait for each other. This applies to the gateway, which has these locks.
+- **Keep the total wait short.** The RabbitMQ consumer runs its handlers on its own thread, so a wait longer than the heartbeat (`Q_HEARTBEAT`, 600 seconds by default) can drop its connection.
+- **Shutdown has 20 seconds.** Docker ends the container after that (`stop_grace_period`). The consumer may use 10 of them. The queue may use 5.
+- **Every new query function needs `@retry_on_connection_error`.** The whole function runs again, so it must be safe to repeat.
+- **If Postgres hangs instead of refusing,** connections are opened one at a time and each may take 10 seconds to fail. A request can then take longer than its 30 seconds in the queue.
+- **A retry after a lost commit can see its own earlier change.** An insert then looks like a duplicate, and a read-and-clear looks already cleared. The steps affected say how to handle it.
+- **The queue will rarely be used.** With a few chats, 20 connections are unlikely to fill, so only a deliberate test will show that it works.
+
+**Step 2: create 6 tables for the gateway (TG-14)**
+
+- 🟢 **Step 2.1** Create `gateway_sessions`, the current session of each user in a chat. Done on 2026-12-29.
+  - 🟢 2.1.1 Chat and user together as the primary key, so each user has one session per chat.
+  - 🟢 2.1.2 Session ID unique, and generated by Postgres as a `UUID`.
+  - 🟢 2.1.3 `pending_reset`, whether the session is waiting to be reset. False for a new session. Added on 2026-12-30, as you asked. A table created before that date does not get the column, because `CREATE TABLE IF NOT EXISTS` leaves an existing table unchanged.
+  - 🟢 2.1.3 The user is stored and is part of the key, as you asked on 2026-12-30. In a private chat nothing changes. In a group, each person would have their own session.
+- 🟢 **Step 2.2** Create `gateway_tasks`, the session of each task. Done on 2026-12-30, because finding a session from a task needs it.
+  - 🟢 2.2.1 Task ID as the primary key, generated by Postgres as a `UUID`. The application created it at first; you changed this on 2026-12-30.
+  - 🟢 2.2.2 No retry flag. It was a column at first and was removed on 2026-12-30 (step 3.3).
+  - 🟢 2.2.3 Expiry time required.
+  - 🟢 2.2.4 Session linked to `gateway_sessions`, so deleting a session deletes its tasks. The chat and user are found through the session.
+- 🔴 **Step 2.3** Create `gateway_drafts`, media waiting for an instruction.
+  - 🔴 2.3.1 Chat as the primary key, so a chat has one draft.
+  - 🔴 2.3.2 Media type limited to image, video or file.
+  - 🔴 2.3.3 Expiry time required.
+- 🔴 **Step 2.4** Create `gateway_polls`, open polls and their latest answer.
+  - 🔴 2.4.1 Poll ID as the primary key.
+  - 🔴 2.4.2 Answer stored as a list of numbers, empty until someone answers.
+  - 🔴 2.4.3 Expiry time required.
+- 🟢 **Step 2.5** `gateway_pending_resets`, resets waiting for tasks to finish. **Not needed**, decided on 2026-12-30, so this table is not created.
+  - 🟢 2.5.1 `pending_reset` in `gateway_sessions` (2.1.3) says who is waiting, and `session_reset_trigger` in `gateway_persistent` (step 2.8) says since when. The task ID was only used in log messages and is no longer kept.
+- 🔴 **Step 2.6** Create `gateway_alert_state`, whether an alert is outstanding.
+  - 🔴 2.6.1 Allow a single row only.
+  - 🔴 2.6.2 No starting row needed, because a missing row means armed.
+- 🟢 **Step 2.8** Create `gateway_persistent`, values for the whole gateway that must survive a restart. Added on 2026-12-30, as you asked.
+  - 🟢 2.8.1 `session_reset_trigger`, when a session reset was triggered. Null means that no reset is outstanding. You did not name a type. `TIMESTAMPTZ` was chosen because the one-hour limit on a waiting reset needs the time it started.
+  - 🟢 2.8.2 `initialise_database()` inserts one null row if the table is empty, so a restart keeps the stored time. There should only be one row at any point in time. A comment states this, but the table does not enforce it.
+  - 🟢 2.8.3 `update_session_reset_trigger()` and `clear_session_reset_trigger()` in `utils_postgres/persistent.py` set the current time and null.
+  - 🟢 2.8.4 `get_session_reset_trigger()` reads the time, and `session_reset_handler.py` uses all three (step 3.8).
+- 🟡 **Step 2.7** Call the table creation from `initialise_application()`.
+  - 🟢 2.7.1 `initialise_database()` in `utils_postgres/database.py` creates the tables through `request_postgres_connection()`. The functions that use a table are in its own file, such as `user_session.py`.
+  - 🟡 2.7.2 Add the tables to that function one at a time, as you asked on 2026-12-29. They are created together in one transaction at startup. The session, task and persistent tables are done.
+  - 🟢 2.7.3 It is the first step in the list passed to `_run_startup_steps()`, before `start_queue_consumer`.
+  - 🟢 2.7.4 Retry if the connection is lost, and stop start-up only for an unexpected error. `initialise_application()` already does both.
+  - 🔴 2.7.5 Test on an empty database, then again with the tables already there.
+
+Created at startup with `CREATE TABLE IF NOT EXISTS`, after Postgres connects and before leftover drafts, polls and resets are processed. The statements ran without errors on a temporary `postgres:18.6` container.
+
+```sql
+CREATE TABLE IF NOT EXISTS gateway_sessions (
+    chat_id BIGINT NOT NULL,
+    user_id BIGINT NOT NULL,
+    session_id UUID UNIQUE NOT NULL DEFAULT gen_random_uuid(),
+    pending_reset BOOLEAN NOT NULL DEFAULT FALSE,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (chat_id, user_id)
+);
+
+CREATE TABLE IF NOT EXISTS gateway_tasks (
+    task_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    session_id UUID NOT NULL REFERENCES gateway_sessions (session_id) ON DELETE CASCADE,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    expires_at TIMESTAMPTZ NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS gateway_drafts (
+    chat_id BIGINT PRIMARY KEY,
+    media_type TEXT NOT NULL CHECK (media_type IN ('image', 'video', 'file')),
+    media_url TEXT NOT NULL,
+    caption TEXT NOT NULL DEFAULT '',
+    has_caption BOOLEAN NOT NULL DEFAULT FALSE,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    expires_at TIMESTAMPTZ NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS gateway_polls (
+    poll_id TEXT PRIMARY KEY,
+    chat_id BIGINT NOT NULL,
+    task_id UUID NOT NULL,
+    message_id BIGINT NOT NULL,
+    user_id BIGINT,
+    option_ids INTEGER[] NOT NULL DEFAULT '{}',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    expires_at TIMESTAMPTZ NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS gateway_alert_state (
+    id BOOLEAN PRIMARY KEY DEFAULT TRUE CHECK (id),
+    armed BOOLEAN NOT NULL DEFAULT TRUE
+);
+
+-- There should only be one row in this table at any point in time.
+CREATE TABLE IF NOT EXISTS gateway_persistent (
+    session_reset_trigger TIMESTAMPTZ
+);
+```
+
+- Names start with `gateway_` because both services share one database and schema.
+- Task and session IDs use the `UUID` type with `gen_random_uuid()`, as in `V-Project-Multimedia-Application`. They were text without hyphens at first, to match the IDs the application created. Postgres now creates both, so messages carry the IDs exactly as stored. You changed this on 2026-12-30. Looking up a malformed ID raises an error instead of finding nothing.
+- A task stores its session instead of its chat. The first design copied the Redis layout, where every entry had to carry its own chat. You corrected this on 2026-12-30.
+- `user_id` is kept with the session only. The gateway serves private chats, where it equals the chat ID, and no code reads it from a task.
+- The other tables have no foreign keys. A draft can exist before its chat has a session, and a poll can outlive its task.
+- The check on `gateway_alert_state.id` allows only one row.
+
+**Step 2: points to note**
+- **The order at startup matters.** The RabbitMQ consumer starts before Redis is opened today, which works because Redis connects on first use. Tables must exist before the consumer handles its first message.
+- **`CREATE TABLE IF NOT EXISTS` never changes an existing table.** Once the tables hold data, a new column needs its own `ALTER TABLE` statement.
+
+**Step 3: write 9 behaviours for the gateway, one per key (TG-12)**
+
+Nine Redis keys become six tables, because `pending_retry` is dropped and the two lists become queries. The session and task functions have new names and arguments, so their callers change at the switch-over.
+
+- 🟡 **Step 3.1** `session:<chat_id>` → `gateway_sessions`. Return the chat's session, or create one if there is none. Two callers at once must get the same session. It never expires. List every chat that has a session, for the global reset. Functions: `generate_session()` (replaced on 2026-12-30), `reset_session()` (removed on 2026-12-30), `get_all_session_chat_ids()` (replaced on 2026-12-30). `insert_session()`, `get_session()`, `get_session_by_task()`, `get_chat_by_session()`, `get_all_pending_reset_sessions()`, `update_session_pending_reset()` and `delete_session()` exist in `utils_postgres/user_session.py`. `reset_session()` still uses Redis.
+  - 🟢 3.1.1 Insert only if the user has no session in the chat, then return the stored one, so two callers get the same ID. Looking up and deleting a session need both the chat and the user.
+  - 🟢 3.1.2 Look up by task, which stores its session. Repairing a missing session is no longer needed, because a task cannot exist without one.
+  - 🟢 3.1.3 The global reset marks every session with `update_session_pending_reset()`, then lists the marked ones with `get_all_pending_reset_sessions()`, which returns the chat and user of each. You agreed to a list here on 2026-12-30. Fetching one session at a time was rejected, because a session waiting on an open task is not deleted, so the function would have to remember its place. If Postgres cannot be reached, the `session_reset` message is retried up to `Q_CONSUME_MAX_ATTEMPTS` times.
+  - 🟢 3.1.4 `_apply_session_reset()` deletes the session with `delete_session()`, done on 2026-12-30. One statement deletes the session, its tasks and its waiting mark. The Redis `reset_session()` was removed. The session ID is read with `get_session()` and sent to `bot_sanctuary` before the delete. If the ID came from the delete, a connection dropped just as it was saved would lose the ID, and nobody would be told. A crash in between repeats the reset, so `bot_sanctuary` can be told twice, which is safe. Known limits: a crash after the delete loses the notice to the user, and if the user writes within the second before a dropped delete is retried, the retry can delete their new session.
+  - 🔴 3.1.5 Test two callers at once, and a crash during a reset.
+  - 🟢 3.1.6 `_handle_update()` calls `insert_session()` before anything else, through `_resolve_session_id()`. If Postgres cannot be reached or the ID is not a valid UUID, the user is asked to repeat what they said and the update is dropped, not retried. Added on 2026-12-30. The ID is then passed to `_push_task()`.
+  - 🟢 3.1.7 `generate_session()` and `_get_or_create_session()` are removed. Button presses, poll events and `delivery_failed` then used `get_session_by_task()`, and since step 3.3 they use the session the message was sent for. A button pressed by someone else in a group therefore still reaches the right one.
+  - 🔴 3.1.8 **Must be done before the gateway is restarted with this code.** Clear the draft and the open polls during a reset. You decided on 2026-12-30 that this waits until both are in Postgres (steps 3.5 to 3.7). `reset_session()` did this in Redis and nothing does now, so an image sent before a reset can be added to the first message after it, for up to an hour. Tasks opened before the restart are not in Postgres and their replies are dropped, so restart with no open tasks.
+- 🟢 **Step 3.2** `task:<task_id>` → `gateway_tasks`. Create a task for the chat's session, look it up, and delete it when finished. It expires after 24 hours. Functions: `create_task_mapping()`, `get_task_mapping()` and `delete_task_mapping()` were removed on 2026-12-30 and replaced by `insert_task()`, `get_chat_id()` and `delete_task()` in `utils_postgres/user_task.py`.
+  - 🟢 3.2.1 Insert the task for an existing session, with an expiry of 24 hours. `_push_task()` and `_handle_reset_command()` do this with the session from `_handle_update()`. If a reset removes the session in between, or Postgres cannot be reached, the user is told the bot is gathering its thoughts and to get back in a while. The reset command keeps the "might be sick" reply.
+  - 🟢 3.2.2 Every insert creates a new task, because Postgres generates the ID. Treating a repeated ID as success was dropped with it on 2026-12-30, because the application no longer supplies an ID that could repeat. If the connection drops just as a task is saved, the retry (step 1.8) creates a second one, and the first stays unused until it expires after 24 hours. A reset could wait for it.
+  - 🟢 3.2.6 `insert_task()` returns `None` if the session is waiting to be reset, as you asked on 2026-12-30, so new messages no longer prolong the wait. It locks the session while it checks, so a task cannot be saved just after the session is marked. The user gets the same replies as in 3.2.1. The mark goes when the reset deletes the session (3.1.4), and the next message creates a new one.
+  - 🟢 3.2.3 Look up by task ID, ignoring expired rows, and return the `chat_id` through its session. The reset still needs this to find the chat that asked for it. Replies find their chat through the session instead (step 3.3).
+  - 🟢 3.2.4 Delete by task ID. The chat is no longer needed. `clear_task()` deletes every task of a user's session in a chat and keeps the session.
+  - 🟢 3.2.5 If Postgres cannot be reached, a reply from `bot_sanctuary` is retried up to `Q_CONSUME_MAX_ATTEMPTS` times. A poll answer or `delivery_failed` is logged and dropped. After an error reply has been sent, a failed delete is ignored so that the reply is not sent again, and the task stays until it expires.
+- 🟢 **Step 3.3** `pending_retry:<task_id>` → not carried over. You agreed on 2026-12-30 that a retry does not need to be stored. In Redis, deleting a finished task also deleted the only record of its chat, so a corrected reply had nowhere to go. The flag delayed that deletion. In Postgres the session keeps the chat, so a finished task can always be deleted. The flag also had a fault, found by reading the code: `bot_sanctuary` sends no `completed` after a poll or buttons, so a rejected one left the flag set and kept the corrected task open. Done on 2026-12-30.
+  - 🟢 3.3.1 `get_chat_by_session()` finds the chat and user of a session.
+  - 🟢 3.3.2 `process_message()` finds the chat with the `session_id` in the reply. A reply without one, or with an unknown one, is logged and dropped.
+  - 🟢 3.3.3 `bot_sanctuary` adds `session_id` to the two replies that lacked it: `completed` for merged messages in `_close_intermediate_task_ids()`, and the error in `_reject_session_clear_request()`. For the second one, the gateway now sends `session_id` with `session_clear_request`, because `bot_sanctuary` did not know which session had asked. Both services must be restarted together.
+  - 🟢 3.3.4 Polls and buttons store the session they are sent for, and `delivery_failed` uses the one in the rejected reply, so none of them need the task. A poll answer, timed-out poll or button press is dropped if a reset has deleted the session, because `bot_sanctuary` would otherwise start the cleared conversation again.
+  - 🟢 3.3.5 `set_pending_retry()`, `pop_pending_retry()` and their two callers are removed. `_handle_completed()` always deletes the task. `get_session_by_task()` has no caller left.
+  - Accepted: a reset can go ahead while a corrected reply is on its way, and that reply is dropped. The conversation is being cleared anyway.
+- 🟢 **Step 3.4** `session_tasks:<chat_id>` → query on `gateway_tasks`. Report whether the user has open tasks in the chat, so that a reset waits for them. Done on 2026-12-30. `session_reset_handler.py` uses `has_open_tasks()` from `utils_postgres/user_task.py` before a reset, after a task finishes and at startup. The Redis one was removed.
+  - 🟢 3.4.1 Check for any unexpired task of the user in the chat, through the session.
+  - 🟢 3.4.2 A failed check never resets a session. The function raises the error and the callers handle it: a `session_reset` message is processed again, startup repeats the step, and after a finished task the error is logged and the session stays marked. Returning yes instead was rejected, because an idle session would then wait for up to an hour with no task left to finish.
+- 🔴 **Step 3.5** `draft:<chat_id>` → `gateway_drafts`. Keep one draft per chat. A new draft replaces an expired one but never a live one. Look up, delete, and list all for startup. It expires after 1 hour. Functions: `create_chat_draft()`, `get_chat_draft()`, `delete_chat_draft()`, `get_all_chat_draft_ids()`.
+  - 🔴 3.5.1 Insert, replacing the existing draft only if it has expired.
+  - 🔴 3.5.2 Look up, returning the caption under its present name `text`.
+  - 🔴 3.5.3 Delete by chat.
+  - 🔴 3.5.4 List all for `close_orphaned_drafts()`.
+  - 🔴 3.5.5 On a retry, treat a draft with the same media as success.
+  - 🔴 3.5.6 Test a live draft and an expired one.
+- 🔴 **Step 3.6** `poll:<poll_id>` → `gateway_polls`. Create, look up and delete a poll, and list all for startup. Each answer replaces the last one and renews the 10-minute expiry, in one update. Functions: `create_poll_mapping()`, `get_poll_mapping()`, `update_poll_answer()`, `delete_poll_mapping()`, `get_all_poll_ids()`.
+  - 🔴 3.6.1 Insert with an expiry of 10 minutes.
+  - 🔴 3.6.2 Look up, returning the same five fields as today.
+  - 🔴 3.6.3 Save the answer and renew the expiry in one update.
+  - 🔴 3.6.4 Delete by poll ID.
+  - 🔴 3.6.5 List all for `close_orphaned_polls()`.
+  - 🔴 3.6.6 On a retry, treat a poll with the same ID as success. Otherwise its answers are not collected.
+- 🔴 **Step 3.7** `session_polls:<chat_id>` → query on `gateway_polls`. List the chat's open polls, so that a reset can close them. Function: `get_session_poll_ids()`.
+  - 🔴 3.7.1 List the unexpired polls of the chat.
+  - 🔴 3.7.2 Return an empty list if the query fails, as today.
+- 🟢 **Step 3.8** `pending_reset:<chat_id>` → `pending_reset` in `gateway_sessions` and `session_reset_trigger` in `gateway_persistent`. Done on 2026-12-30. `set_pending_reset()`, `get_pending_reset()`, `clear_pending_reset()` and `get_all_pending_resets()` were removed from Redis.
+  - 🟢 3.8.5 The reset works by chat and user, done on 2026-12-30. Each function in `session_reset_handler.py` passes on the user, and `get_chat_id()` returns both as a `ChatUser`. That class is in `config.py`, and `get_chat_by_session()` and `get_all_pending_reset_sessions()` return it too. A reset waiting in Redis from before this change is not carried over, so restart with no waiting resets.
+  - 🔴 3.8.6 In a group, drafts and polls still work by chat only, so one user's reset clears another's.
+  - 🟢 3.8.1 A waiting reset is forced, even with a task open, when the trigger is null, when the current time is less than it, or when it is an hour old (`PENDING_RESET_MAX_WAIT_SECONDS`). You asked for the first two. The hour was kept, because without it a normal wait would never end. The trigger is the time the reset started, so a time ahead of the clock means that the clock moved backwards.
+  - 🟢 3.8.2 The trigger is stored before the sessions are marked, and the sessions are listed before the trigger is read. In any other order, a new reset could look like one without a time and be forced at once.
+  - 🟢 3.8.3 The mark is deleted together with the session, so a crash before that repeats the reset instead of losing it. The trigger is cleared once no session is waiting.
+  - 🟢 3.8.4 If Postgres is lost when a task finishes, the error is logged and the session stays marked. Raising it would process the message again and repeat an error reply to the user. The reset then waits for the one-hour limit or the next startup.
+  - 🟡 3.8.7 Known limits. One time applies to every session, so a second reset restarts the hour for those already waiting. If the last waiting session finishes at the moment a new reset starts, the new time can be cleared and the new reset is forced early, but not lost.
+- 🔴 **Step 3.9** `tier2_alert_armed` → `gateway_alert_state`. Read and set the flag. A missing row or a failed read means armed. Functions: `get_tier2_alert_armed()`, `set_tier2_alert_armed()`.
+  - 🔴 3.9.1 Read the flag, treating a missing row or a failure as armed.
+  - 🔴 3.9.2 Set the flag, creating the row the first time.
+  - 🔴 3.9.3 Test that an alert left open before a restart still gets its recovery notice.
+
+Rules that apply to all of step 3:
+- Each function repeats its `with request_postgres_connection()` block a limited number of times after an `OperationalError`, then returns its usual failure value. The settings for this replace `REDIS_TASK_MAX_ATTEMPTS` and `REDIS_TASK_RETRY_DELAY`.
+- Expired rows are ignored by every read and removed by the clean-up thread below (TG-15).
+- A reset deletes the session, its tasks and its waiting mark in one statement, so a crash cannot leave them half done. The draft joins them when `gateway_drafts` exists, and is in Redis until then. The lock per chat is kept for polls.
+- An administrator whose chat has no session gets one when sending the reset command, because the command creates a task. That chat then also receives the reset notice.
+- One more behaviour changes. In Redis an expired task stays in the chat's list and delays a reset until the ceiling applies. In Postgres it stops counting once it expires.
+
+**Step 3: points to note**
+- **Use Postgres's clock for expiry.** Set and compare `expires_at` with `NOW()`, so that one clock decides.
+- **Expiry must stay longer than the timers in memory.** A draft lives up to 55 minutes against 60, and a poll up to 8 against 10. TG-02 lets button presses add time, so check the draft expiry when it is built.
+- **A failed look-up and a missing task look the same to the caller.** Both drop the bot's reply, as today. Postgres is on the USB SSD while Redis is on the SD card, so a disconnected SSD would now cause this.
+- **Two locks are held while a query runs:** the poll lock in `poll_response_handler.py` and the alert lock in `error_handling.py`. A long wait there delays every poll, or every message sent.
+- **Not covered by Postgres alone.** A database change and a RabbitMQ message cannot be saved together. For example, `_finalise_poll()` deletes the poll before it sends the answer, so a crash in between loses that answer. This is the same today, and changing the order could send an answer twice instead.
+- **Expired while the gateway was off.** A poll or draft that expires during a long stop is ignored at startup, so the user gets no closing message. Redis does the same.
+
+**Clean-up thread for expired data (TG-15)**
+
+**A new thread is needed in the gateway, and only there.** Redis deletes expired data itself, and Postgres does not. The thread keeps the tables small. It is not needed for correct behaviour, because every read already ignores expired rows.
+
+| Data | Wiped by the thread | When |
+|------|---------------------|------|
+| `gateway_tasks` | Yes | 24 hours after creation |
+| `gateway_drafts` | Yes | 1 hour after creation |
+| `gateway_polls` | Yes | 10 minutes after creation or the last answer |
+| `gateway_sessions` | No | Only a reset removes it. Wiping it would end a conversation |
+| `gateway_alert_state` | No | A single row |
+| `gateway_persistent` | No | A single row, set to null instead of deleted |
+| `sanctuary_active_tasks` | No | An old row means unfinished work, which startup needs to find |
+| `sanctuary_alert_throttle` | No | A single row, whose times are checked when read |
+
+- 🟢 **Clean-up 1** Add a setting for how often it runs. `TASK_RESET_INTERVAL_SECONDS`, every hour by default, agreed on 2026-12-30.
+- 🟡 **Clean-up 2** Write one function per table that deletes its expired rows through the adapter and returns how many were removed, so that each table keeps its queries in its own file. The thread logs the numbers. `clear_expired_task()` in `utils_postgres/user_task.py` is done and in use. Drafts and polls follow with their tables.
+- 🟢 **Clean-up 3** Run it on its own thread, with start and stop functions like those of the pending-reset ceiling thread. It is in `utils_session/task_reset_handler.py`. It is separate from the ceiling thread so that a slow clean-up cannot delay a reset. An idle thread costs about 24 KB of memory and almost no CPU, measured on the Raspberry Pi.
+- 🟢 **Clean-up 4** Start it after the leftover drafts, polls and resets have been processed. Stop it before the pool closes. The first run is one interval after startup.
+- 🟢 **Clean-up 5** If a run fails, log it and try again at the next one. The thread must not end.
+- 🔴 **Clean-up 6** Test that expired rows go, live rows stay, and a poll answered during the clean-up is kept.
+
+- A separate thread is proposed over reusing the ceiling thread, which runs every minute and has a different purpose. Reusing it would save a thread but tie the two together.
+- Anything else you want wiped, such as sessions unused for a number of days, can be added as another rule here (TG-16).
+
+**Plan: gateway stages**
+
+The full plan is in `bot_sanctuary/CODE_TODO.md` section 20. The gateway takes part in these stages:
+- **Stage 2, Postgres (TG-13, TG-14, TG-12).** The connection pool, shared login and queue are done. Build the tables, then the key behaviours. Switch over with no open tasks and after the SSD passes its write test (`bot_sanctuary` BS-47), then remove Redis.
+- **Stage 4, workspace (TG-11).** Create `workspace_id` once per chat and send it beside `session_id`.
+- **Stage 7, reset.** The refresh command and its whitelist stay as they are. `bot_sanctuary` consolidates before it clears.
+
+**Still open**
+- 🟡 **P2 · BUILD** [TG-14] Create the 6 tables at startup. The session, task and persistent tables are done. Drafts, polls and the alert state remain, and `gateway_pending_resets` is not needed (step 2.5).
+- 🟡 **P2 · BUILD** [TG-12] Write the 9 key behaviours, keeping the retry, locking and expiry of the Redis layer, then stop using Redis. Only the connection is done.
+- 🟡 **P2 · BUILD** [TG-15] Add the clean-up thread for expired tasks, drafts and polls. The thread runs and clears tasks. Drafts and polls join it when their tables exist.
+- 🟢 **P2 · BUILD** Keep the pending-reset ceiling thread running after an error. Done on 2026-12-30. `_pending_reset_ceiling_loop()` logs the error and tries again on the next round. Before, one uncaught error stopped it until the gateway restarted, and the Postgres functions raise errors where the Redis ones handled their own.
+- 🔴 **P3 · DECIDE** [TG-16] Whether anything else should be wiped automatically, and after how long.
+- 🔴 **P3 · DECIDE** Whether to copy existing sessions from Redis at the switch-over. Without a copy, each chat starts a new conversation once.
+- 🔴 **P2 · BUILD** [TG-11] Create `workspace_id` and add it to every message that carries `session_id`.
+- 🔴 **P3 · DECIDE** A command to erase a chat's notes and memory, and who may use it.
+- 🔴 **P3 · DECIDE** Whether the reset notice ("let's start fresh") should change once the bot remembers after a reset.
+
+---
+
+## 16. Start-up and shutdown concerns from V-Project-Multimedia-Application
+
+**Status:** 🟡 Ongoing
+
+**In short:** Four start-up and shutdown concerns were already settled in `V-Project-Multimedia-Application`, but only its start-up retry was copied here on 2026-12-28. All four were completed on 2026-12-29. A related publish error found on the way is still open. The same work applies to `bot_sanctuary`.
+
+| # | Concern | Status |
+|---|---------|--------|
+| 1 | A stop signal can freeze the application | 🟢 Closed |
+| 2 | Connections close while the consumer still uses them | 🟢 Closed |
+| 3 | An unexpected start-up error ends the application without a log entry or clean-up | 🟢 Closed |
+| 4 | A dependency lost partway through start-up is not retried | 🟢 Closed |
+
+**What was done (concern 1)**
+- The signal handler only raises `ShutdownRequested`, and only for the first signal (`utilities/utilities.py`).
+- `main()` catches it around start-up and the wait, ignores later signals, logs the one received, sets the shutdown event and terminates.
+
+**What was done (concern 2, TG-17)**
+- `stop_queue_consumer()` waits up to `Q_CONSUMER_STOP_TIMEOUT` (10 seconds) for the consumer to finish its current message. Connections are closed after that.
+- A connection that fails to close is logged, and the remaining clean-up continues.
+- Docker's stop time is 20 seconds in `compose.dev.yml` and in this service's `setup.sh`.
+
+**What was done (concern 3, TG-18)**
+- `initialise_application()` catches any unexpected error, logs it as critical with its traceback, sets the shutdown event and returns `False`. `main()` then terminates as in a normal stop.
+
+**What was done (concern 4, TG-19)**
+- `_run_startup_steps()` runs the steps that follow the first connection. If Postgres or RabbitMQ is lost during one, it waits 5 seconds and repeats that step, without a limit.
+
+**Behaviour**
+- A stop is acted on at once, even during start-up. It can interrupt start-up at any point, with the same result as a crash there.
+- A signal in the moment just before the main thread starts waiting may be noticed only when Docker ends the container. That project accepted the same limit.
+- A message being handled is finished and acknowledged before the connections close. If it takes longer than the wait, shutdown continues and RabbitMQ delivers it again after the restart.
+- After an unexpected start-up error the application exits with code 0. Docker Compose still restarts it, so a lasting fault keeps restarting it. The standalone `setup.sh` has no restart policy, so there the container stays stopped.
+- An error before logging is ready, such as a folder that cannot be created, appears only in the container output.
+- The Telegram polling thread is not waited for, because one request can last 40 seconds. Telegram sends an unconfirmed update again.
+
+**Why**
+- The handler used to log and set the event. Setting it needs a lock that the main thread may already hold, so the application could wait for itself until Docker ended it.
+- Setting the event before logging was rejected in that project, because it still froze.
+- The consumer used to be told to stop without being waited for, so a message could be cut off halfway and handled twice.
+- Docker's default of 10 seconds is shorter than the waits inside the application.
+- A start-up error used to appear only in the container output, not in the log file, and nothing was closed.
+- Only the failed step is repeated, unlike in that project, which repeats the whole setup. Repeating everything could close a new poll as if it were left over from the last run.
+- The second check of the consumer in that project was left out, because the wait already covers it.
+
+**Still open**
+- 🔴 **P2 · BUILD** [TG-20] If the RabbitMQ container is stopped while the application runs, its host name cannot be found. `queue_push_task()` does not catch that error (`socket.gaierror`), so the publish fails at once instead of being retried. Found while working on concern 4 and left out because it is outside it.

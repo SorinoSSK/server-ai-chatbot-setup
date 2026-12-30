@@ -12,17 +12,25 @@ services:
       Q_PASSWORD: "${CHATBOT_RABBITMQ_PASSWORD}"
       REDIS_USERNAME: "${CHATBOT_REDIS_USERNAME}"
       REDIS_PASSWORD: "${CHATBOT_REDIS_PASSWORD}"
+      DB_DATABASE: "${CHATBOT_POSTGRES_DATABASE}"
+      DB_USER: "${CHATBOT_POSTGRES_USERNAME}"
+      DB_PASSWORD: "${CHATBOT_POSTGRES_PASSWORD}"
     # ports:
     #   - "${CHATBOT_TELEGRAM_GATEWAY_DEV_PORT}:${CHATBOT_TELEGRAM_GATEWAY_DEV_PORT}"
     volumes:
       - "${DEV_PATH}/${CHATBOT_TELEGRAM_GATEWAY_PATH_NAME}/telegram_gateway_application:/telegram_gateway/telegram_gateway_application"
+      - "gateway_logs:/telegram_gateway/telegram_gateway_application/data/logs"
+    # RabbitMQ and Postgres only set the start order, because each application retries both until they are reachable.
     depends_on:
       rabbitmq:
-        condition: service_healthy
+        condition: service_started
+      postgres:
+        condition: service_started
       redis:
         condition: service_healthy
     networks:
       - "chatbot-app-network"
+    stop_grace_period: 20s
     restart: unless-stopped
 
   bot-sanctuary:
@@ -59,16 +67,25 @@ services:
       SMTP_PASSWORD: "${CHATBOT_SMTP_PASSWORD}"
       REDIS_USERNAME: "${CHATBOT_BOT_SANCTUARY_REDIS_USERNAME}"
       REDIS_PASSWORD: "${CHATBOT_BOT_SANCTUARY_REDIS_PASSWORD}"
+      DB_DATABASE: "${CHATBOT_POSTGRES_DATABASE}"
+      DB_USER: "${CHATBOT_POSTGRES_USERNAME}"
+      DB_PASSWORD: "${CHATBOT_POSTGRES_PASSWORD}"
     volumes:
       - "${DEV_PATH}/${CHATBOT_BOT_SANCTUARY_PATH_NAME}/bot_sanctuary_application:/bot_sanctuary/bot_sanctuary_application"
+      - "sanctuary_repositories:/bot_sanctuary/bot_sanctuary_application/data/repositories"
+      - "sanctuary_logs:/bot_sanctuary/bot_sanctuary_application/data/logs"
       - "${DEV_PATH}/${CHATBOT_BOT_SANCTUARY_PATH_NAME}/bot_directory/claude:/home/bot_sanctuary_usr/.claude"
+    # RabbitMQ and Postgres only set the start order, because each application retries both until they are reachable.
     depends_on:
       rabbitmq:
-        condition: service_healthy
+        condition: service_started
+      postgres:
+        condition: service_started
       redis:
         condition: service_healthy
     networks:
       - "chatbot-app-network"
+    stop_grace_period: 90s
     restart: unless-stopped
 
   rabbitmq:
@@ -88,6 +105,8 @@ services:
       interval: "10s"
       timeout: "5s"
       retries: 5
+    # A negative value makes the kernel stop other processes first when the host runs out of memory.
+    oom_score_adj: -500
     restart: unless-stopped
 
   redis:
@@ -115,7 +134,52 @@ services:
       retries: 5
     restart: unless-stopped
 
+  postgres:
+    image: "postgres:18.6"
+    container_name: "${CHATBOT_POSTGRES_CONTAINER_NAME}"
+    environment:
+      TZ: "${CHATBOT_TZ}"
+      POSTGRES_USER: "${CHATBOT_POSTGRES_USERNAME:?}"
+      POSTGRES_PASSWORD: "${CHATBOT_POSTGRES_PASSWORD:?}"
+      POSTGRES_DB: "${CHATBOT_POSTGRES_DATABASE:?}"
+      PGDATA: "/var/lib/postgresql/data"
+    volumes:
+      - "postgres_data:/var/lib/postgresql/data"
+    networks:
+      - "chatbot-app-network"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: "10s"
+      timeout: "5s"
+      retries: 5
+    oom_score_adj: -500
+    restart: unless-stopped
+
 volumes:
+  gateway_logs:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: "${CHATBOT_LOGS_PATH}/gateway"
+  sanctuary_repositories:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: "${CHATBOT_DATA_PATH}/sanctuary/repositories"
+  sanctuary_logs:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: "${CHATBOT_LOGS_PATH}/sanctuary"
+  postgres_data:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: "${CHATBOT_DATA_PATH}/postgres"
   redis_data:
     driver: local
     driver_opts:

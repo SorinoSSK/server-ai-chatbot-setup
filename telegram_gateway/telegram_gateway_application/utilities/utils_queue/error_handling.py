@@ -20,7 +20,7 @@ import logging
 import threading
 
 from ...config import settings
-from ..utils_redis.database import generate_session, get_tier2_alert_armed, set_tier2_alert_armed, set_pending_retry
+from ..utils_redis.database import get_tier2_alert_armed, set_tier2_alert_armed
 
 # =============================================================================
 # G L O B A L   V A R I A B L E
@@ -57,12 +57,15 @@ def load_tier2_alert_state() -> None:
     else:
         logger.warning("Tier 2 alert state loaded from Redis: disarmed - an incident was left outstanding by a prior run. The next successful send will push a gateway_recover.")
 
-def push_tier1_delivery_failed(task_id: str, attempted_type: str, status_code: int | None, reason: str) -> bool:
+def push_tier1_delivery_failed(task_id: str, session_id: str, attempted_type: str, status_code: int | None, reason: str) -> bool:
     """
     Pushes a Tier 1 (per-task, actionable) delivery-failure event onto Q_CHANNEL_OUT.
 
     Args:
         task_id (str)
+
+        session_id (str):
+            The session the rejected reply was sent for.
 
         attempted_type (str):
             "image" | "video" | "album" | "file" | "text" | "poll".
@@ -79,33 +82,25 @@ def push_tier1_delivery_failed(task_id: str, attempted_type: str, status_code: i
 
     Notes:
         - Used only when a specific request was rejected (by Telegram, or by local validation) - never for connection-level failures, which carry no "wrong tool" signal and are reported via record_send_failure() instead.
-        - session_id is resolved via generate_session() and is mandatory on every outbound payload - see utils_redis/database.py.
-        - Once actually pushed, also marks task_id as having a retry outstanding (set_pending_retry()) - see utils_queue/message_handler.py::_handle_completed(), which checks this before tearing down the task's mapping, so the corrective reply bot_sanctuary is expected to publish for this same task_id still has somewhere to land. Not set at all if the push itself fails - no retry is realistically coming for an event that never reached bot_sanctuary.
     """
     from .queue import queue_push_task
 
-    session_id = generate_session(task_id=task_id)
-    if not session_id:
-        logger.error(f"Failed to resolve session_id for task_id={task_id}. Tier 1 delivery_failed event dropped.")
+    payload = {
+        "task_id": task_id,
+        "session_id": session_id,
+        "type": "delivery_failed",
+        "tier": 1,
+        "attempted_type": attempted_type,
+        "status_code": status_code,
+        "reason": reason
+    }
+
+    if not queue_push_task(payload):
+        logger.error(f"Failed to push Tier 1 delivery_failed event for task_id={task_id} to RabbitMQ. Event dropped.")
         return False
     else:
-        payload = {
-            "task_id": task_id,
-            "session_id": session_id,
-            "type": "delivery_failed",
-            "tier": 1,
-            "attempted_type": attempted_type,
-            "status_code": status_code,
-            "reason": reason
-        }
-
-        if not queue_push_task(payload):
-            logger.error(f"Failed to push Tier 1 delivery_failed event for task_id={task_id} to RabbitMQ. Event dropped.")
-            return False
-        else:
-            set_pending_retry(task_id)
-            logger.info(f"Pushed Tier 1 delivery_failed event for task_id={task_id} (attempted_type={attempted_type}, status_code={status_code}).")
-            return True
+        logger.info(f"Pushed Tier 1 delivery_failed event for task_id={task_id} (attempted_type={attempted_type}, status_code={status_code}).")
+        return True
 
 def record_send_success(status_code: int | None = None) -> None:
     """

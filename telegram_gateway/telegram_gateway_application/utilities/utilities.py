@@ -13,17 +13,13 @@
 # =============================================================================
 # I M P O R T   H E A D E R
 
-import logging
+import signal
 import threading
 
+from collections.abc import Callable
 from datetime import datetime
 
 from ..config import settings
-
-# =============================================================================
-# G L O B A L   V A R I A B L E
-
-logger = logging.getLogger(__name__)
 
 # =============================================================================
 
@@ -44,35 +40,34 @@ def application_time() -> datetime:
     """
     return datetime.now(settings.TZ)
 
-def application_time_diff(reference: float) -> float:
+class ShutdownRequested(BaseException):
     """
-    Computes the number of seconds elapsed since a previously captured epoch timestamp, measured against application_time().
+    Raised on the main thread when a shutdown signal is received.
 
-    Args:
-        reference (float):
-            An earlier point in time as a POSIX timestamp - normally application_time().timestamp(), as stored by whatever originally recorded it.
-
-    Returns:
-        float:
-            Elapsed seconds since reference, measured against application_time().
-
-    Notes:
-        - Exists alongside application_time() for callers that persist a bare epoch float rather than a datetime, and only ever need the elapsed duration back, not the wall-clock time itself.
+    Derives from BaseException, so `except Exception` blocks do not catch it.
     """
-    return application_time().timestamp() - reference
+
+    def __init__(self, signum: int) -> None:
+        super().__init__(signum)
+        self.signum = signum
 
 class ShutdownSignal(threading.Event):
     """
-    Wraps threading.Event to add is_terminating() and a signal.signal()-compatible handle_signal().
+    Wraps threading.Event to add is_terminating(), trig_terminating_signal() and a signal handler, handle_signal().
 
     Example:
         shutdown_event = ShutdownSignal()
-        signal.signal(signal.SIGINT, shutdown_event.handle_signal)
-        signal.signal(signal.SIGTERM, shutdown_event.handle_signal)
-        ...
-        while not shutdown_event.is_terminating():
-            ...
+        setShutdownCallback(shutdown_event.handle_signal)
+        try:
+            shutdown_event.wait()
+        except ShutdownRequested:
+            shutdown_event.trig_terminating_signal()
     """
+
+    def __init__(self) -> None:
+        super().__init__()
+        # Set by the first shutdown signal, so later signals do not raise again.
+        self._shutdown_requested = False
 
     def is_terminating(self) -> bool:
         """
@@ -87,9 +82,21 @@ class ShutdownSignal(threading.Event):
         """
         return self.is_set()
 
+    def trig_terminating_signal(self) -> None:
+        """
+        Signals shutdown to every thread by setting the event.
+
+        Args:
+            None
+
+        Returns:
+            None
+        """
+        self.set()
+
     def handle_signal(self, signum, frame) -> None:
         """
-        Signal handler compatible with signal.signal() - signals shutdown when invoked.
+        Signal handler compatible with signal.signal() - interrupts the main thread with ShutdownRequested when invoked.
 
         Args:
             signum (int):
@@ -100,8 +107,36 @@ class ShutdownSignal(threading.Event):
 
         Returns:
             None
+
+        Raises:
+            ShutdownRequested:
+                On the first signal, carrying the signal number.
+
+        Notes:
+            - Takes no lock and logs nothing, since the main thread may already hold the lock it would wait for.
+            - Only the first signal raises; later ones return without effect.
         """
-        logger.info(f"Shutdown signal received (signum={signum}).")
-        self.set()
+        if self._shutdown_requested:
+            return
+        else:
+            self._shutdown_requested = True
+            raise ShutdownRequested(signum)
+
+def setShutdownCallback(callback: Callable | signal.Handlers) -> None:
+    """
+    Sets the handler run for SIGINT and SIGTERM.
+
+    Args:
+        callback (Callable | signal.Handlers):
+            Signal handler taking the signal number and frame, or signal.SIG_IGN or signal.SIG_DFL.
+
+    Returns:
+        None
+
+    Notes:
+        - Must be called on the main thread, as required by the signal module.
+    """
+    signal.signal(signal.SIGINT, callback)
+    signal.signal(signal.SIGTERM, callback)
 
 # =============================================================================

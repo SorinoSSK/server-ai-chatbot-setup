@@ -218,6 +218,7 @@ class Settings:
         DEFAULT_Q_BLOCKED_CONNECTION_TIMEOUT                    = 300
         DEFAULT_Q_CONSUME_RETRY_DELAY                           = 1
         DEFAULT_Q_CONSUME_MAX_ATTEMPTS                          = 5
+        DEFAULT_Q_CONSUMER_STOP_TIMEOUT                         = 10
         DEFAULT_Q_CONNECT_RETRY_DELAY_SECONDS                   = 5
         self.Q_HOST                                             = os.getenv("Q_HOST") or DEFAULT_Q_HOST
         self.Q_USER                                             = os.getenv("Q_USER") or DEFAULT_Q_USER
@@ -232,6 +233,7 @@ class Settings:
         self.Q_BLOCKED_CONNECTION_TIMEOUT                       = get_env_int("Q_BLOCKED_CONNECTION_TIMEOUT", DEFAULT_Q_BLOCKED_CONNECTION_TIMEOUT)
         self.Q_CONSUME_RETRY_DELAY                              = get_env_int("Q_CONSUME_RETRY_DELAY", DEFAULT_Q_CONSUME_RETRY_DELAY)
         self.Q_CONSUME_MAX_ATTEMPTS                             = get_env_int("Q_CONSUME_MAX_ATTEMPTS", DEFAULT_Q_CONSUME_MAX_ATTEMPTS)
+        self.Q_CONSUMER_STOP_TIMEOUT                            = get_env_int("Q_CONSUMER_STOP_TIMEOUT", DEFAULT_Q_CONSUMER_STOP_TIMEOUT)
         self.Q_CONNECT_RETRY_DELAY_SECONDS                      = get_env_int("Q_CONNECT_RETRY_DELAY_SECONDS", DEFAULT_Q_CONNECT_RETRY_DELAY_SECONDS)
 
         # SMTP / Mailer
@@ -381,6 +383,32 @@ class Settings:
         self.REDIS_SOCKET_TIMEOUT                               = get_env_int("REDIS_SOCKET_TIMEOUT", DEFAULT_REDIS_SOCKET_TIMEOUT)
         self.REDIS_SOCKET_KEEPALIVE                             = get_env_bool("REDIS_SOCKET_KEEPALIVE", DEFAULT_REDIS_SOCKET_KEEPALIVE)
         self.REDIS_HEALTH_CHECK_INTERVAL                        = get_env_int("REDIS_HEALTH_CHECK_INTERVAL", DEFAULT_REDIS_HEALTH_CHECK_INTERVAL)
+
+        # Postgres Connection
+        DEFAULT_DB_HOST                                         = "chatbot-postgres"
+        DEFAULT_DB_PORT                                         = 5432
+        DEFAULT_DB_DATABASE                                     = "chatbot_db"
+        DEFAULT_DB_USER                                         = ""
+        DEFAULT_DB_PASSWORD                                     = ""
+        DEFAULT_DB_POOL_MIN_CONN                                = 5
+        DEFAULT_DB_POOL_MAX_CONN                                = 20
+        DEFAULT_DB_POOL_MAX_RETRY                               = 5
+        DEFAULT_DB_QUEUE_TIMEOUT_SECONDS                        = 30
+        DEFAULT_DB_QUEUE_DRAIN_SECONDS                          = 5
+        DEFAULT_DB_CONNECT_TIMEOUT_SECONDS                      = 10
+        DEFAULT_DB_CONNECT_RETRY_DELAY_SECONDS                  = 5
+        self.DB_HOST                                            = os.getenv("DB_HOST") or DEFAULT_DB_HOST
+        self.DB_PORT                                            = get_env_int("DB_PORT", DEFAULT_DB_PORT)
+        self.DB_DATABASE                                        = os.getenv("DB_DATABASE") or DEFAULT_DB_DATABASE
+        self.DB_USER                                            = os.getenv("DB_USER") or DEFAULT_DB_USER
+        self.DB_PASSWORD                                        = os.getenv("DB_PASSWORD") or DEFAULT_DB_PASSWORD
+        self.DB_POOL_MIN_CONN                                   = get_env_int("DB_POOL_MIN_CONN", DEFAULT_DB_POOL_MIN_CONN)
+        self.DB_POOL_MAX_CONN                                   = get_env_int("DB_POOL_MAX_CONN", DEFAULT_DB_POOL_MAX_CONN)
+        self.DB_POOL_MAX_RETRY                                  = get_env_int("DB_POOL_MAX_RETRY", DEFAULT_DB_POOL_MAX_RETRY)
+        self.DB_QUEUE_TIMEOUT_SECONDS                           = get_env_int("DB_QUEUE_TIMEOUT_SECONDS", DEFAULT_DB_QUEUE_TIMEOUT_SECONDS)
+        self.DB_QUEUE_DRAIN_SECONDS                             = get_env_int("DB_QUEUE_DRAIN_SECONDS", DEFAULT_DB_QUEUE_DRAIN_SECONDS)
+        self.DB_CONNECT_TIMEOUT_SECONDS                         = get_env_int("DB_CONNECT_TIMEOUT_SECONDS", DEFAULT_DB_CONNECT_TIMEOUT_SECONDS)
+        self.DB_CONNECT_RETRY_DELAY_SECONDS                     = get_env_int("DB_CONNECT_RETRY_DELAY_SECONDS", DEFAULT_DB_CONNECT_RETRY_DELAY_SECONDS)
 
 def get_env_int(name: str, default: int, minimum: int = 1) -> int:
         """

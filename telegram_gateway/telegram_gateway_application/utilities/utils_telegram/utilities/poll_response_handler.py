@@ -21,15 +21,16 @@
 import time
 import logging
 import threading
+from psycopg2 import OperationalError
 
 from ....config import settings
 from ..gateway_outbound import send_message, stop_poll
+from ...utils_postgres.user_session import get_chat_by_session
 from ...utils_redis.database import (
     get_poll_mapping,
     update_poll_answer,
     delete_poll_mapping,
-    get_all_poll_ids,
-    generate_session
+    get_all_poll_ids
 )
 
 # =============================================================================
@@ -44,12 +45,15 @@ _active_polls: dict[str, dict] = {}
 
 # =============================================================================
 
-def _push_poll_answer(task_id: str, option_ids: list) -> None:
+def _push_poll_answer(task_id: str, session_id: str | None, option_ids: list) -> None:
     """
     Pushes a compiled poll answer to the outbound queue, on the existing task payload shape.
 
     Args:
         task_id (str)
+
+        session_id (str | None):
+            The session the poll was sent for.
 
         option_ids (list)
 
@@ -57,15 +61,19 @@ def _push_poll_answer(task_id: str, option_ids: list) -> None:
         None
 
     Notes:
-        - user_id is not part of this payload - a poll only ever has one possible responder (the chat's own user, per this gateway's 1 user : 1 chat model), so task_id already resolves the poll back to its chat unambiguously; see database.py::generate_session() for how session_id is resolved from task_id when no chat_id is directly available at this call site.
-        - session_id is resolved via generate_session() and is mandatory on every outbound payload - see utils_redis/database.py.
+        - user_id is not part of this payload - a poll only ever has one possible responder (the chat's own user, per this gateway's 1 user : 1 chat model), so task_id already resolves the poll back to its chat unambiguously.
+        - The event is dropped if the session no longer exists, since a reset has cleared the conversation it belongs to.
         - Deferred import of queue_push_task to avoid a circular import (queue.py -> message_handler.py -> this module -> queue.py).
     """
     from ...utils_queue.queue import queue_push_task
 
-    session_id = generate_session(task_id=task_id)
-    if not session_id:
-        logger.error(f"Failed to resolve session_id for task_id={task_id}. Poll answer dropped.")
+    try:
+        chat = get_chat_by_session(session_id) if session_id else None
+    except OperationalError:
+        chat = None
+
+    if chat is None:
+        logger.error(f"No session found for session_id={session_id} (task_id={task_id}). Poll answer dropped.")
         return
     elif not queue_push_task({
         "task_id": task_id,
@@ -80,12 +88,15 @@ def _push_poll_answer(task_id: str, option_ids: list) -> None:
     else:
         logger.info(f"Pushed poll answer for task_id={task_id} to RabbitMQ.")
 
-def _push_poll_timed_out(task_id: str) -> None:
+def _push_poll_timed_out(task_id: str, session_id: str | None) -> None:
     """
     Pushes a poll_timed_out event to the outbound queue - the positive signal a poll ended with no answer ever recorded, since no other payload is pushed on this path.
 
     Args:
         task_id (str)
+
+        session_id (str | None):
+            The session the poll was sent for.
 
     Returns:
         None
@@ -93,14 +104,18 @@ def _push_poll_timed_out(task_id: str) -> None:
     Notes:
         - See TODO.md §8 - closes the gap where an unanswered poll previously left the backend with nothing to act on, which could leave the task_id open in session_tasks:<chat_id> indefinitely (and by extension, a deferred session_reset waiting on it forever - see utils_session/session_reset_handler.py).
         - Routed by task_id the same way a real poll_answer already is - the deciding logic belongs to whichever agent currently owns task_id (re-ask, treat as declined, escalate, or simply send back completed/error), not to the orchestrator or this gateway.
-        - session_id is resolved via generate_session() and is mandatory on every outbound payload - see utils_redis/database.py.
+        - The event is dropped if the session no longer exists, since a reset has cleared the conversation it belongs to.
         - Deferred import of queue_push_task to avoid a circular import (queue.py -> message_handler.py -> this module -> queue.py).
     """
     from ...utils_queue.queue import queue_push_task
 
-    session_id = generate_session(task_id=task_id)
-    if not session_id:
-        logger.error(f"Failed to resolve session_id for task_id={task_id}. poll_timed_out event dropped.")
+    try:
+        chat = get_chat_by_session(session_id) if session_id else None
+    except OperationalError:
+        chat = None
+
+    if chat is None:
+        logger.error(f"No session found for session_id={session_id} (task_id={task_id}). poll_timed_out event dropped.")
         return
     elif not queue_push_task({
         "task_id": task_id,
@@ -119,7 +134,7 @@ def _finalise_poll(poll_id: str, mapping: dict) -> None:
         poll_id (str)
 
         mapping (dict):
-            {"chat_id", "task_id", "message_id", "user_id", "option_ids"} - see get_poll_mapping().
+            {"chat_id", "task_id", "session_id", "message_id", "user_id", "option_ids"} - see get_poll_mapping().
 
     Returns:
         None
@@ -130,6 +145,7 @@ def _finalise_poll(poll_id: str, mapping: dict) -> None:
     """
     chat_id = mapping.get("chat_id")
     task_id = mapping.get("task_id")
+    session_id = mapping.get("session_id")
     message_id = mapping.get("message_id")
     option_ids = mapping.get("option_ids") or []
 
@@ -137,13 +153,13 @@ def _finalise_poll(poll_id: str, mapping: dict) -> None:
     delete_poll_mapping(poll_id, chat_id)
 
     if option_ids:
-        _push_poll_answer(task_id, option_ids)
+        _push_poll_answer(task_id, session_id, option_ids)
     else:
         send_message(
             chat_id,
             f"{settings.TELEGRAM_BOT_NAME} didn't hear back in time, so the poll's been closed for now."
         )
-        _push_poll_timed_out(task_id)
+        _push_poll_timed_out(task_id, session_id)
 
     logger.info(f"Closed poll_id={poll_id} for chat_id={chat_id} (answered={bool(option_ids)}).")
 

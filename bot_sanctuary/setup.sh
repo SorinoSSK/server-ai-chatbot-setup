@@ -67,6 +67,7 @@ bs_dev_run_docker()
     if [[ -n "${dev_path}" ]]; then
         echo "Exposed bot_sanctuary_application."
         docker run -d \
+            --stop-timeout 90 \
             --name "${CHATBOT_BOT_SANCTUARY_DEV_CONTAINER_NAME}" \
             --network "${CHATBOT_NETWORK_NAME}" \
             -e "Q_USER=${CHATBOT_RABBITMQ_USERNAME}" \
@@ -98,11 +99,15 @@ bs_dev_run_docker()
             -e "SMTP_PASSWORD=${CHATBOT_SMTP_PASSWORD}" \
             -e "REDIS_USERNAME=${CHATBOT_BOT_SANCTUARY_REDIS_USERNAME}" \
             -e "REDIS_PASSWORD=${CHATBOT_BOT_SANCTUARY_REDIS_PASSWORD}" \
+            -e "DB_DATABASE=${CHATBOT_POSTGRES_DATABASE}" \
+            -e "DB_USER=${CHATBOT_POSTGRES_USERNAME}" \
+            -e "DB_PASSWORD=${CHATBOT_POSTGRES_PASSWORD}" \
             -v "${dev_path}/bot_sanctuary_application:/bot_sanctuary/bot_sanctuary_application" \
             -v "${dev_path}/bot_directory/claude:/home/bot_sanctuary_usr/.claude" \
             "${CHATBOT_BOT_SANCTUARY_DEV_IMAGE_NAME}"
     else
         docker run -d \
+            --stop-timeout 90 \
             --name "${CHATBOT_BOT_SANCTUARY_DEV_CONTAINER_NAME}" \
             --network "${CHATBOT_NETWORK_NAME}" \
             -e "Q_USER=${CHATBOT_RABBITMQ_USERNAME}" \
@@ -134,6 +139,9 @@ bs_dev_run_docker()
             -e "SMTP_PASSWORD=${CHATBOT_SMTP_PASSWORD}" \
             -e "REDIS_USERNAME=${CHATBOT_BOT_SANCTUARY_REDIS_USERNAME}" \
             -e "REDIS_PASSWORD=${CHATBOT_BOT_SANCTUARY_REDIS_PASSWORD}" \
+            -e "DB_DATABASE=${CHATBOT_POSTGRES_DATABASE}" \
+            -e "DB_USER=${CHATBOT_POSTGRES_USERNAME}" \
+            -e "DB_PASSWORD=${CHATBOT_POSTGRES_PASSWORD}" \
             "${CHATBOT_BOT_SANCTUARY_DEV_IMAGE_NAME}"
     fi
 }

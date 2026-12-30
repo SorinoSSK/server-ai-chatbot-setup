@@ -18,7 +18,7 @@
 #   - Drafts created before captioned media stopped being staged may still hold a caption - the finalisation branch that joins it with the follow-up text is kept for them only, and is otherwise unreachable.
 #   - Only one pending draft per chat_id at a time.
 #   - Album items (media_group_id) are never staged as a draft - the user is asked to resend one at a time; the reply is deduped per media_group_id.
-#   - Accepted updates get a task_id via create_task_mapping() before being queued - chat_id/user_id live only in Redis, keyed by task_id.
+#   - Accepted updates get a task_id via insert_task() before being queued - chat_id/user_id live only in PostgreSQL, with the task's session.
 #   - offset only advances once an update is fully handled - a failed update is retried up to TELEGRAM_UPDATE_MAX_ATTEMPTS times, halting its batch meanwhile.
 #
 # =============================================================================
@@ -26,20 +26,22 @@
 
 import time
 import json
+import uuid
 import logging
 import requests
+from psycopg2 import OperationalError
+from psycopg2.errors import ForeignKeyViolation
 
 from ...config import settings
 from ..utilities import ShutdownSignal
 from ..utils_gatekeeper.gatekeeper import track_unauthorised_access
+from ..utils_postgres.user_session import insert_session, get_chat_by_session
+from ..utils_postgres.user_task import insert_task, delete_task
 from ..utils_queue.queue import queue_push_task
 from ..utils_redis.database import (
-    create_task_mapping,
-    delete_task_mapping,
     get_chat_draft,
     create_chat_draft,
-    delete_chat_draft,
-    generate_session
+    delete_chat_draft
 )
 from ..utils_session.session_reset_handler import push_session_clear_request
 from .gateway_outbound import send_message, log_sanitised_exception
@@ -295,14 +297,14 @@ def _is_reset_command(text: str) -> bool:
     normalised_command = " ".join(f"{settings.TELEGRAM_BOT_NAME} refresh yourself".split()).lower()
     return normalised_text == normalised_command
 
-def _handle_reset_command(chat_id: int, user_id: int) -> None:
+def _handle_reset_command(chat_id: int, session_id: str) -> None:
     """
     Handles the global-reset admin command - mints a real task_id (same as _push_task() would), then pushes a session_clear_request instead of a normal task payload.
 
     Args:
         chat_id (int)
 
-        user_id (int)
+        session_id (str)
 
     Returns:
         None
@@ -311,19 +313,23 @@ def _handle_reset_command(chat_id: int, user_id: int) -> None:
         - Only ever called once chat_id is already confirmed whitelisted and the message text is already confirmed to match the command phrase exactly - see _is_reset_command()/_handle_update().
         - No special-casing for the requesting admin's own chat/session beyond this point - its own eventual open task is swept and resolved identically to any other chat's, once the orchestrator's session_reset comes back.
         - Mirrors _push_task()'s own failure-handling shape (apology message on a failed mint/push), for consistency.
-        - A failed push rolls back the just-created task mapping - without this, the task_id would otherwise linger open for this chat indefinitely, with nothing ever going to close it.
+        - A failed push deletes the just-created task - without this, the task_id would otherwise linger open for this chat indefinitely, with nothing ever going to close it.
     """
-    task_id = create_task_mapping(chat_id, user_id)
+    try:
+        task_id = insert_task(session_id)
+    except (OperationalError, ForeignKeyViolation):
+        task_id = None
+
     if not task_id:
-        logger.error(f"Failed to create task mapping for reset command from chat_id={chat_id}. Command dropped.")
+        logger.error(f"Failed to create task for reset command from chat_id={chat_id}. Command dropped.")
         send_message(
             chat_id,
             f"{settings.TELEGRAM_BOT_NAME} have been working hard and might be sick. "
             f"Could you check on {settings.TELEGRAM_BOT_NAME}?"
         )
-    elif not push_session_clear_request(task_id, chat_id):
-        logger.error(f"Failed to push session_clear_request for chat_id={chat_id} (task_id={task_id}). Rolling back task mapping. Command dropped.")
-        delete_task_mapping(task_id, chat_id)
+    elif not push_session_clear_request(task_id, session_id, chat_id):
+        logger.error(f"Failed to push session_clear_request for chat_id={chat_id} (task_id={task_id}). Deleting the task. Command dropped.")
+        delete_task(task_id)
         send_message(
             chat_id,
             f"{settings.TELEGRAM_BOT_NAME} is bedridden and will try to help you when "
@@ -333,14 +339,46 @@ def _handle_reset_command(chat_id: int, user_id: int) -> None:
         start_typing(task_id, chat_id)
         logger.info(f"Pushed session_clear_request task_id={task_id} for chat_id={chat_id} to the outbound queue.")
 
-def _push_task(chat_id: int, user_id: int, text: str, image_url: str = "", video_url: str = "", file_url: str = "") -> None:
+def _resolve_task_id(chat_id: int, session_id: str) -> str | None:
     """
-    Creates a task mapping and pushes the task payload to RabbitMQ, notifying the user on failure.
+    Creates a task for the session.
+
+    Args:
+        chat_id (int):
+            Used only in this function's own log lines.
+
+        session_id (str)
+
+    Returns:
+        str | None:
+            The task_id; None if PostgreSQL cannot be reached, the session no longer exists or is waiting to be reset, or the task_id is not a valid UUID.
+    """
+    try:
+        task_id = insert_task(session_id)
+        if task_id is None:
+            logger.warning(f"Session of chat_id={chat_id} is waiting to be reset. Task rejected.")
+            return None
+        else:
+            uuid.UUID(task_id)
+            return task_id
+    except OperationalError:
+        log_sanitised_exception(f"Failed to reach PostgreSQL for the task of chat_id={chat_id}.")
+        return None
+    except ForeignKeyViolation:
+        logger.error(f"Session of chat_id={chat_id} no longer exists.")
+        return None
+    except ValueError:
+        logger.error(f"Task of chat_id={chat_id} is not a valid UUID.")
+        return None
+
+def _push_task(chat_id: int, session_id: str, text: str, image_url: str = "", video_url: str = "", file_url: str = "") -> None:
+    """
+    Creates a task and pushes the task payload to RabbitMQ, notifying the user on failure.
 
     Args:
         chat_id (int)
 
-        user_id (int)
+        session_id (str)
 
         text (str)
 
@@ -358,29 +396,22 @@ def _push_task(chat_id: int, user_id: int, text: str, image_url: str = "", video
 
     Notes:
         - At most one of image_url/video_url/file_url is expected to be non-empty.
-        - session_id is resolved/created via generate_session() and is mandatory on every outbound payload - see utils_redis/database.py.
+        - session_id is already resolved by _handle_update() and is mandatory on every outbound payload.
         - coding_allowed is always present on the payload - True if chat_id is in settings.SESSION_RESET_ALLOWED_CHAT_IDS, False otherwise (default).
         - start_typing() begins only after queue_push_task() succeeds.
+        - A failed push deletes the just-created task, so it does not stay open.
     """
-    task_id = create_task_mapping(chat_id, user_id)
-    if not task_id:
-        logger.error(f"Failed to create task mapping for chat_id={chat_id}. Message dropped.")
+    task_id = _resolve_task_id(chat_id, session_id)
+    if task_id is None:
+        logger.error(f"Failed to resolve task_id for chat_id={chat_id}. Message dropped.")
         send_message(
             chat_id,
-            f"{settings.TELEGRAM_BOT_NAME} have been working hard and might be sick. "
-            f"Could you check on {settings.TELEGRAM_BOT_NAME}?"
+            f"{settings.TELEGRAM_BOT_NAME} is gathering some thoughts. "
+            f"Could you get back to {settings.TELEGRAM_BOT_NAME} in a while?"
         )
         return
     else:
-        session_id = generate_session(chat_id=chat_id)
-        if not session_id:
-            logger.error(f"Failed to resolve session_id for chat_id={chat_id}. Message dropped.")
-            send_message(
-                chat_id,
-                f"{settings.TELEGRAM_BOT_NAME} have been working hard and might be sick. "
-                f"Could you check on {settings.TELEGRAM_BOT_NAME}?"
-            )
-        elif not queue_push_task({
+        if not queue_push_task({
             "task_id": task_id,
             "session_id": session_id,
             "text": text or "",
@@ -389,7 +420,12 @@ def _push_task(chat_id: int, user_id: int, text: str, image_url: str = "", video
             "file_url": file_url or "",
             "coding_allowed": chat_id in settings.SESSION_RESET_ALLOWED_CHAT_IDS
         }):
-            logger.error(f"Failed to push task_id={task_id} to RabbitMQ for chat_id={chat_id}. Message dropped.")
+            logger.error(f"Failed to push task_id={task_id} to RabbitMQ for chat_id={chat_id}. Deleting the task. Message dropped.")
+            try:
+                delete_task(task_id)
+            except OperationalError:
+                log_sanitised_exception(f"Failed to delete task_id={task_id} for chat_id={chat_id}.")
+
             send_message(
                 chat_id,
                 f"{settings.TELEGRAM_BOT_NAME} is bedridden and will try to help you when "
@@ -399,7 +435,7 @@ def _push_task(chat_id: int, user_id: int, text: str, image_url: str = "", video
             start_typing(task_id, chat_id)
             logger.info(f"Pushed task_id={task_id} for chat_id={chat_id} to the outbound queue.")
 
-def _push_button_press(chat_id: int, purpose: str, payload: dict, task_id: str | None) -> None:
+def _push_button_press(chat_id: int, purpose: str, payload: dict, task_id: str | None, session_id: str | None) -> None:
     """
     Pushes a validated button press to the outbound queue, against the task_id it was originally sent on.
 
@@ -415,19 +451,22 @@ def _push_button_press(chat_id: int, purpose: str, payload: dict, task_id: str |
         task_id (str | None):
             The task_id the buttoned message was published against - not expected to be None for a bot_sanctuary-issued button in practice, since only "draft_continue" registers with task_id=None, and that purpose never reaches this function - see _handle_update().
 
+        session_id (str | None):
+            The session the buttoned message was sent for.
+
     Returns:
         None
 
     Notes:
         - Mirrors poll_response_handler.py::_push_poll_answer()'s task_id-reuse pattern for polls - never mints a new task_id, since bot_sanctuary already has this one open.
-        - session_id is resolved via generate_session() and is mandatory on every outbound payload.
+        - The press is dropped if the session no longer exists, since a reset has cleared the conversation it belongs to.
     """
     if not task_id:
         logger.error(f"Validated callback_query from chat_id={chat_id} for purpose={purpose!r} carries no task_id - button_press dropped.")
     else:
-        session_id = generate_session(task_id=task_id)
-        if not session_id:
-            logger.error(f"Failed to resolve session_id for task_id={task_id}. Button press dropped.")
+        chat = get_chat_by_session(session_id) if session_id else None
+        if chat is None:
+            logger.error(f"No session found for session_id={session_id} (task_id={task_id}). Button press dropped.")
         elif not queue_push_task({
             "task_id": task_id,
             "session_id": session_id,
@@ -466,6 +505,30 @@ def _handle_poll_answer(poll_answer: dict) -> None:
     elif not handle_poll_answer(poll_id, user_id, option_ids):
         logger.warning(f"Received poll_answer for unknown/already-closed poll_id={poll_id}.")
 
+def _resolve_session_id(chat_id: int, user_id: int) -> str | None:
+    """
+    Retrieves the user's session in the chat, creating it if there is none.
+
+    Args:
+        chat_id (int)
+
+        user_id (int)
+
+    Returns:
+        str | None:
+            The session_id; None if PostgreSQL cannot be reached or the session_id is not a valid UUID.
+    """
+    try:
+        session_id = insert_session(chat_id, user_id)
+        uuid.UUID(session_id)
+        return session_id
+    except OperationalError:
+        log_sanitised_exception(f"Failed to reach PostgreSQL for the session of chat_id={chat_id}.")
+        return None
+    except ValueError:
+        logger.error(f"Session of chat_id={chat_id} is not a valid UUID.")
+        return None
+
 def _handle_update(chat_id: int, user_id: int, update: dict) -> None:
     """
     Routes an accepted (authorised) update through the media/draft/finalisation flow.
@@ -482,98 +545,109 @@ def _handle_update(chat_id: int, user_id: int, update: dict) -> None:
 
     Notes:
         - See module Notes above for the overall draft flow.
+        - Resolves the user's session first - without a valid one, the user is told and the update is dropped.
         - Prunes _recent_media_groups on every update, not just album items.
         - callback_query updates are validated via validate_bot_callback() here, rather than falling through to the text branch (which would otherwise read them as empty-text).
         - Any purpose not otherwise handled above is pushed back onto the outbound queue as a button_press, against the same task_id the buttoned message was originally published on - mirrors utils_telegram/utilities/poll_response_handler.py::_push_poll_answer()'s existing task_id-reuse pattern for polls.
         - The global-reset admin command (_is_reset_command()/_handle_reset_command(), CODE_TODO.md's Part 1) is only checked on a plain text message with no draft pending - never against a draft-finalising instruction. A draft's media always takes priority; the finalising text is only ever read as an instruction for that media, never as this command, even in the coincidental case where it happens to match the phrase exactly.
     """
-    _prune_recent_media_groups()
-
-    if "callback_query" in update:
-        callback_data = update["callback_query"].get("data") or ""
-        result = validate_bot_callback(callback_data, chat_id)
-        if result is None:
-            logger.warning(f"Ignored unrecognised callback_query from chat_id={chat_id}.")
-        elif result["purpose"] == "draft_continue":
-            if not continue_draft_timer(chat_id):
-                logger.warning(f"Received draft_continue callback for chat_id={chat_id} but no active draft timer.")
-        else:
-            _push_button_press(chat_id, result["purpose"], result["payload"], result["task_id"])
+    session_id = _resolve_session_id(chat_id, user_id)
+    if session_id is None:
+        logger.error(f"Failed to resolve session_id for chat_id={chat_id}. Update dropped.")
+        send_message(
+            chat_id,
+            f"Sorry, {settings.TELEGRAM_BOT_NAME} missed what you just said. "
+            f"Could you repeat that, please?"
+        )
         return
     else:
-        message = update.get("message") or update.get("edited_message") or {}
-        media = _extract_media(message)
+        _prune_recent_media_groups()
 
-        if media and media["media_group_id"]:
-            if _should_reply_to_album(media["media_group_id"]):
-                existing_draft = get_chat_draft(chat_id)
-                logger.info(f"Prompted chat_id={chat_id} to resend album (media_group_id={media['media_group_id']}) items individually.")
-                if existing_draft:
-                    _send_still_curious(chat_id, existing_draft["media_type"])
-                else:
-                    send_message(
-                        chat_id,
-                        f"Ooh, {settings.TELEGRAM_BOT_NAME} loves a good album! Could you send them one "
-                        f"at a time with instructions for each, please?"
-                    )
+        if "callback_query" in update:
+            callback_data = update["callback_query"].get("data") or ""
+            result = validate_bot_callback(callback_data, chat_id)
+            if result is None:
+                logger.warning(f"Ignored unrecognised callback_query from chat_id={chat_id}.")
+            elif result["purpose"] == "draft_continue":
+                if not continue_draft_timer(chat_id):
+                    logger.warning(f"Received draft_continue callback for chat_id={chat_id} but no active draft timer.")
+            else:
+                _push_button_press(chat_id, result["purpose"], result["payload"], result["task_id"], result["session_id"])
             return
-        elif media and (media["caption"] or "").strip():
-            if "edited_message" in update and "message" not in update:
-                logger.info(f"Ignored edited caption on {media['media_type']} for chat_id={chat_id}.")
-                return
-            else:
-                media_url = _resolve_file_url(media["file_id"])
-                if not media_url:
-                    logger.error(f"Failed to resolve file_id={media['file_id']} for chat_id={chat_id}. Captioned {media['media_type']} not pushed.")
-                    send_message(
-                        chat_id,
-                        f"{settings.TELEGRAM_BOT_NAME} had trouble receiving that - could you try resending it?"
-                    )
-                else:
-                    logger.info(f"Captioned {media['media_type']} for chat_id={chat_id} accepted as a task input.")
-                    _push_task(chat_id, user_id, media["caption"].strip(), **{_MEDIA_FIELD_NAMES[media["media_type"]]: media_url})
-                return
-        elif media:
-            existing_draft = get_chat_draft(chat_id)
-            if existing_draft:
-                logger.info(f"New {media['media_type']} for chat_id={chat_id} ignored - {existing_draft['media_type']} draft already pending.")
-                _send_still_curious(chat_id, existing_draft["media_type"])
-                return
-            else:
-                media_url = _resolve_file_url(media["file_id"])
-                if not media_url:
-                    logger.error(f"Failed to resolve file_id={media['file_id']} for chat_id={chat_id}. Draft not created.")
-                    send_message(
-                        chat_id,
-                        f"{settings.TELEGRAM_BOT_NAME} had trouble receiving that - could you try resending it?"
-                    )
-                    return
-                else:
-                    caption = (media["caption"] or "").strip()
-                    if create_chat_draft(chat_id, media["media_type"], media_url, caption, bool(caption)):
-                        start_draft_timer(chat_id, media["media_type"])
-                    else:
-                        logger.error(f"Failed to create draft for chat_id={chat_id}. Message dropped.")
-                    return
         else:
-            text = message.get("text") or ""
-            existing_draft = get_chat_draft(chat_id)
-            if existing_draft:
-                stop_draft_timer(chat_id)
-                delete_chat_draft(chat_id)
-                logger.info(f"Finalising {existing_draft['media_type']} draft for chat_id={chat_id} into a task.")
+            message = update.get("message") or update.get("edited_message") or {}
+            media = _extract_media(message)
 
-                if existing_draft["has_caption"] and existing_draft["text"]:
-                    final_text = f"{existing_draft['text']} {text}".strip()
+            if media and media["media_group_id"]:
+                if _should_reply_to_album(media["media_group_id"]):
+                    existing_draft = get_chat_draft(chat_id)
+                    logger.info(f"Prompted chat_id={chat_id} to resend album (media_group_id={media['media_group_id']}) items individually.")
+                    if existing_draft:
+                        _send_still_curious(chat_id, existing_draft["media_type"])
+                    else:
+                        send_message(
+                            chat_id,
+                            f"Ooh, {settings.TELEGRAM_BOT_NAME} loves a good album! Could you send them one "
+                            f"at a time with instructions for each, please?"
+                        )
+                return
+            elif media and (media["caption"] or "").strip():
+                if "edited_message" in update and "message" not in update:
+                    logger.info(f"Ignored edited caption on {media['media_type']} for chat_id={chat_id}.")
+                    return
                 else:
-                    final_text = text
-
-                field_name = _MEDIA_FIELD_NAMES[existing_draft["media_type"]]
-                _push_task(chat_id, user_id, final_text, **{field_name: existing_draft["media_url"]})
-            elif chat_id in settings.SESSION_RESET_ALLOWED_CHAT_IDS and _is_reset_command(text):
-                _handle_reset_command(chat_id, user_id)
+                    media_url = _resolve_file_url(media["file_id"])
+                    if not media_url:
+                        logger.error(f"Failed to resolve file_id={media['file_id']} for chat_id={chat_id}. Captioned {media['media_type']} not pushed.")
+                        send_message(
+                            chat_id,
+                            f"{settings.TELEGRAM_BOT_NAME} had trouble receiving that - could you try resending it?"
+                        )
+                    else:
+                        logger.info(f"Captioned {media['media_type']} for chat_id={chat_id} accepted as a task input.")
+                        _push_task(chat_id, session_id, media["caption"].strip(), **{_MEDIA_FIELD_NAMES[media["media_type"]]: media_url})
+                    return
+            elif media:
+                existing_draft = get_chat_draft(chat_id)
+                if existing_draft:
+                    logger.info(f"New {media['media_type']} for chat_id={chat_id} ignored - {existing_draft['media_type']} draft already pending.")
+                    _send_still_curious(chat_id, existing_draft["media_type"])
+                    return
+                else:
+                    media_url = _resolve_file_url(media["file_id"])
+                    if not media_url:
+                        logger.error(f"Failed to resolve file_id={media['file_id']} for chat_id={chat_id}. Draft not created.")
+                        send_message(
+                            chat_id,
+                            f"{settings.TELEGRAM_BOT_NAME} had trouble receiving that - could you try resending it?"
+                        )
+                        return
+                    else:
+                        caption = (media["caption"] or "").strip()
+                        if create_chat_draft(chat_id, media["media_type"], media_url, caption, bool(caption)):
+                            start_draft_timer(chat_id, media["media_type"])
+                        else:
+                            logger.error(f"Failed to create draft for chat_id={chat_id}. Message dropped.")
+                        return
             else:
-                _push_task(chat_id, user_id, text)
+                text = message.get("text") or ""
+                existing_draft = get_chat_draft(chat_id)
+                if existing_draft:
+                    stop_draft_timer(chat_id)
+                    delete_chat_draft(chat_id)
+                    logger.info(f"Finalising {existing_draft['media_type']} draft for chat_id={chat_id} into a task.")
+
+                    if existing_draft["has_caption"] and existing_draft["text"]:
+                        final_text = f"{existing_draft['text']} {text}".strip()
+                    else:
+                        final_text = text
+
+                    field_name = _MEDIA_FIELD_NAMES[existing_draft["media_type"]]
+                    _push_task(chat_id, session_id, final_text, **{field_name: existing_draft["media_url"]})
+                elif chat_id in settings.SESSION_RESET_ALLOWED_CHAT_IDS and _is_reset_command(text):
+                    _handle_reset_command(chat_id, session_id)
+                else:
+                    _push_task(chat_id, session_id, text)
 
 def poll_updates() -> None:
     """
@@ -589,7 +663,7 @@ def poll_updates() -> None:
 
     Notes:
         - stop_polling() may take up to TELEGRAM_POLL_TIMEOUT + TELEGRAM_CLIENT_TIMEOUT to take effect if a request is in flight.
-        - Requires Redis to be initialised - see create_task_mapping().
+        - Requires PostgreSQL and Redis to be initialised.
     """
     api_url = f"{settings.TELEGRAM_API_BASE_URL}/bot{settings.TELEGRAM_BOT_TOKEN}/getUpdates"
     offset = None

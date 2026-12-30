@@ -58,6 +58,8 @@ get_masked_config_variables()
     echo "CHATBOT_SMTP_PASSWORD"
     echo "CHATBOT_BOT_SANCTUARY_REDIS_USERNAME"
     echo "CHATBOT_BOT_SANCTUARY_REDIS_PASSWORD"
+    echo "CHATBOT_POSTGRES_USERNAME"
+    echo "CHATBOT_POSTGRES_PASSWORD"
 }
 
 generate_config_sample()
@@ -143,9 +145,40 @@ create_redis_data_path()
     mkdir -p "${CHATBOT_REDIS_DATA_PATH}"
 }
 
+# Creates a directory and any missing parents, owned by the user who ran the script, including through sudo.
+create_user_directory()
+{
+    local directory="${1}"
+    local parent_directory="$(dirname "${directory}")"
+    local owner_uid="${SUDO_UID:-$(id -u)}"
+    local owner_gid="${SUDO_GID:-$(id -g)}"
+
+    if [[ -d "${directory}" ]]; then
+        return 0
+    fi
+
+    create_user_directory "${parent_directory}"
+
+    if [[ -w "${parent_directory}" ]]; then
+        install -d -o "${owner_uid}" -g "${owner_gid}" "${directory}"
+    else
+        echo "SYSTEM: sudo is required to create ${directory}"
+        sudo install -d -o "${owner_uid}" -g "${owner_gid}" "${directory}"
+    fi
+}
+
+create_application_data_path()
+{
+    create_user_directory "${CHATBOT_DATA_PATH}/sanctuary/repositories"
+    create_user_directory "${CHATBOT_DATA_PATH}/postgres"
+    create_user_directory "${CHATBOT_LOGS_PATH}/gateway"
+    create_user_directory "${CHATBOT_LOGS_PATH}/sanctuary"
+}
+
 run_dev()
 {
     cp ./config.ini ./.env
+    create_application_data_path
     tg_dev_remove_docker
     bs_dev_remove_docker
     create_redis_data_path

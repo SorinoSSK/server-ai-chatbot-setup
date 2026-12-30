@@ -52,6 +52,7 @@ sequenceDiagram
     Init->>Session: resync_pending_resets()
     Note over Session,Redis: see §8.6 for detail
     Init->>Session: start_pending_reset_ceiling_sweep() (background thread)
+    Init->>Session: start_task_reset() (background thread, clears expired tasks hourly)
     Init->>Gateway: start poll_updates() (background thread)
     Main->>Main: shutdown_event.wait() (blocks main thread)
 ```
@@ -70,15 +71,17 @@ sequenceDiagram
     participant Redis as Redis
 
     OS->>ShutdownEvt: SIGINT / SIGTERM
-    ShutdownEvt->>ShutdownEvt: handle_signal() -> set()
-    Main->>Main: shutdown_event.wait() unblocks
+    ShutdownEvt->>Main: handle_signal() raises ShutdownRequested (first signal only)
+    Main->>Main: ignore later signals, log the one received
+    Main->>ShutdownEvt: trig_terminating_signal()
     Main->>Term: terminate_application()
     Term->>Gateway: stop_polling()
     Term->>Session: stop_pending_reset_ceiling_sweep()
-    Term->>MQ: stop_queue_consumer()
+    Term->>Session: stop_task_reset()
+    Term->>MQ: stop_queue_consumer() (waits up to Q_CONSUMER_STOP_TIMEOUT)
     Term->>MQ: close_rabbitmq_connection()
     Term->>Redis: close_redis_connection()
-    Note over Gateway,MQ: threads not force-joined - exit on their own next wake-up
+    Note over Gateway,Session: these threads are not joined - they exit on their own next wake-up
 ```
 
 ---
@@ -143,27 +146,28 @@ sequenceDiagram
     participant User
     participant TG as Telegram Bot API
     participant Handler as _handle_update() / _push_task()
-    participant Redis
+    participant Postgres
     participant MQ as RabbitMQ (Q_CHANNEL_OUT)
     participant Typing as typing_indicator
 
     User->>TG: sends plain text message
     TG-->>Handler: update delivered via getUpdates
-    Handler->>Redis: create_task_mapping(chat_id, user_id)
-    alt mapping creation fails
-        Redis-->>Handler: None
-        Handler->>TG: sendMessage ("might be sick, check on me")
-    else mapping created
-        Redis-->>Handler: task_id
-        Handler->>Redis: generate_session(chat_id)
-        alt session resolution fails
-            Redis-->>Handler: None
-            Handler->>TG: sendMessage ("might be sick, check on me")
-        else session resolved
-            Redis-->>Handler: session_id
+    Handler->>Postgres: insert_session(chat_id, user_id)
+    alt PostgreSQL unreachable or invalid session_id
+        Postgres-->>Handler: error
+        Handler->>TG: sendMessage ("missed what you just said, please repeat")
+    else session resolved
+        Postgres-->>Handler: session_id
+        Handler->>Postgres: insert_task(session_id)
+        alt task creation fails, or the session is waiting to be reset
+            Postgres-->>Handler: error or None
+            Handler->>TG: sendMessage ("gathering some thoughts, get back in a while")
+        else task created
+            Postgres-->>Handler: task_id
             Handler->>MQ: queue_push_task({task_id, session_id, text})
             alt push fails
                 MQ-->>Handler: False
+                Handler->>Postgres: delete_task(task_id)
                 Handler->>TG: sendMessage ("bedridden, will help when better")
             else push succeeds
                 MQ-->>Handler: True
@@ -388,20 +392,20 @@ sequenceDiagram
     participant MQ as RabbitMQ (Q_CHANNEL_IN)
     participant Consumer as queue_consume_task()
     participant Handler as message_handler
-    participant Redis
+    participant Postgres
     participant Button as button_prompt_handler
     participant TG as Telegram Bot API
 
-    Orchestrator->>MQ: publish {type: text, task_id, text, buttons?}
+    Orchestrator->>MQ: publish {type: text, task_id, session_id, text, buttons?}
     MQ-->>Consumer: deliver message
     Consumer->>Handler: process_message(payload)
     Handler->>Handler: stop_typing(task_id)
-    Handler->>Redis: get_task_mapping(task_id)
-    alt mapping not found
-        Redis-->>Handler: None
+    Handler->>Postgres: get_chat_by_session(session_id)
+    alt session not found
+        Postgres-->>Handler: None
         Handler->>Handler: log error & drop
-    else mapping found
-        Redis-->>Handler: {chat_id, user_id}
+    else session found
+        Postgres-->>Handler: chat_id, user_id
         alt buttons provided and valid
             Handler->>Button: register_bot_button() per button spec
             Handler->>Button: send_message_with_buttons(chat_id, text, rows)
@@ -499,27 +503,27 @@ sequenceDiagram
     participant Orchestrator
     participant MQ as RabbitMQ (Q_CHANNEL_IN)
     participant Handler as message_handler
-    participant Redis
+    participant Postgres
     participant Session as session_reset_handler
     participant TG as Telegram Bot API
 
     alt type = completed
-        Orchestrator->>MQ: {type: completed, task_id}
+        Orchestrator->>MQ: {type: completed, task_id, session_id}
         MQ-->>Handler: deliver
-        Handler->>Redis: delete_task_mapping(task_id, chat_id)
-        Handler->>Session: resolve_pending_reset_if_ready(chat_id)
+        Handler->>Postgres: delete_task(task_id)
+        Handler->>Session: resolve_pending_reset_if_ready(chat_id, user_id)
     else type = error, error_type = token_exhausted
-        Orchestrator->>MQ: {type: error, error_type, message: seconds_left}
+        Orchestrator->>MQ: {type: error, task_id, session_id, error_type, message: seconds_left}
         MQ-->>Handler: deliver
         Handler->>TG: sendMessage ("taking a nap" [+ duration if valid])
-        Handler->>Redis: delete_task_mapping(task_id, chat_id)
-        Handler->>Session: resolve_pending_reset_if_ready(chat_id)
+        Handler->>Postgres: delete_task(task_id)
+        Handler->>Session: resolve_pending_reset_if_ready(chat_id, user_id)
     else type = error, other error_type
-        Orchestrator->>MQ: {type: error, message}
+        Orchestrator->>MQ: {type: error, task_id, session_id, message}
         MQ-->>Handler: deliver
         Handler->>TG: sendMessage (html.escape(message), parse_mode=HTML)
-        Handler->>Redis: delete_task_mapping(task_id, chat_id)
-        Handler->>Session: resolve_pending_reset_if_ready(chat_id)
+        Handler->>Postgres: delete_task(task_id)
+        Handler->>Session: resolve_pending_reset_if_ready(chat_id, user_id)
     else type = session_reset (task_id present or absent)
         Orchestrator->>MQ: {type: session_reset, task_id?}
         MQ-->>Handler: deliver (dispatched ahead of the shared task_id gate)
@@ -679,7 +683,7 @@ sequenceDiagram
     participant Admin as Whitelisted chat
     participant TG as Telegram Bot API
     participant Gateway as gateway_inbound (_handle_reset_command)
-    participant Redis
+    participant Postgres
     participant MQ as RabbitMQ
     participant Orchestrator
 
@@ -689,21 +693,21 @@ sequenceDiagram
     alt not whitelisted, or text doesn't match, or a draft is pending
         Gateway->>Gateway: fall through to _push_task() as an ordinary text message
     else whitelisted admin command, no draft pending
-        Gateway->>Redis: create_task_mapping(chat_id, user_id)
-        alt mapping creation fails
-            Redis-->>Gateway: None
+        Gateway->>Postgres: insert_task(session_id)
+        alt task creation fails, or the session is waiting to be reset
+            Postgres-->>Gateway: error or None
             Gateway->>TG: sendMessage (apology)
-        else mapping created
-            Redis-->>Gateway: task_id
-            Gateway->>MQ: push {type: session_clear_request, task_id}
+        else task created
+            Postgres-->>Gateway: task_id
+            Gateway->>MQ: push {type: session_clear_request, task_id, session_id}
             alt push fails
                 MQ-->>Gateway: False
-                Gateway->>Redis: delete_task_mapping(task_id, chat_id) (rollback)
+                Gateway->>Postgres: delete_task(task_id) (rollback)
                 Gateway->>TG: sendMessage (apology)
             else push succeeds
                 Orchestrator->>Orchestrator: sweep already in progress?
                 alt sweep already in progress
-                    Orchestrator->>MQ: push {type: completed | error, task_id} (request ignored, nothing else happens)
+                    Orchestrator->>MQ: push {type: error, task_id, session_id} (request ignored, nothing else happens)
                 else no sweep in progress
                     Orchestrator->>MQ: push {type: session_reset, task_id} IMMEDIATELY
                     Note over Orchestrator: then begins gracefully finishing/clearing every session it holds, in parallel with §8.1 below
@@ -721,6 +725,7 @@ sequenceDiagram
     participant MQ as RabbitMQ (Q_CHANNEL_IN)
     participant Handler as message_handler
     participant Session as session_reset_handler
+    participant Postgres
     participant Redis
     participant TG as Telegram Bot API
 
@@ -729,37 +734,39 @@ sequenceDiagram
     Handler->>Session: handle_session_reset_request(task_id)
     Note over Session: no whitelist check here - trusted as already authorised (§8.0), or bot-triggered directly
     alt task_id present
-        Session->>Redis: get_task_mapping(task_id)
-        alt mapping found
-            Redis-->>Session: {chat_id}
-            Session->>Redis: delete_task_mapping(task_id, chat_id) (closes it like a completed/error)
-        else mapping not found (already expired)
+        Session->>Postgres: get_chat_id(task_id)
+        alt task found
+            Postgres-->>Session: chat_id, user_id
+            Session->>Postgres: delete_task(task_id) (closes it like a completed/error)
+        else task not found (already expired)
             Session->>Session: log error, proceed regardless
         end
     else task_id absent (orchestrator triggered the reset itself)
         Session->>Session: nothing to close, proceed straight to the sweep
     end
-    Session->>Redis: get_all_session_chat_ids()
-    Redis-->>Session: [chat_id, ...]
-    loop each chat_id, independently
-        Session->>Redis: has_open_tasks(chat_id)
+    Session->>Postgres: update_session_reset_trigger() (stores the current time)
+    Session->>Postgres: update_session_pending_reset(True) (marks every session)
+    Session->>Postgres: get_all_pending_reset_sessions()
+    Postgres-->>Session: [(chat_id, user_id), ...]
+    loop each session, independently
+        Session->>Postgres: has_open_tasks(chat_id, user_id)
         alt open task(s) exist
-            Redis-->>Session: True
-            Session->>Redis: set_pending_reset(chat_id, task_id if this is the triggering chat_id else SYSTEM_TRIGGERED_TASK_ID)
-            Note over Session: no user-facing notice sent yet
+            Postgres-->>Session: True
+            Note over Session: stays marked in Postgres, no user-facing notice sent yet
         else no open tasks
-            Redis-->>Session: False
-            Session->>Redis: clear_pending_reset(chat_id) (defensive, usually a no-op)
-            Session->>Session: _apply_session_reset(chat_id)
+            Postgres-->>Session: False
+            Session->>Session: _apply_session_reset(chat_id, user_id)
             Session->>Session: stop_draft_timer(chat_id)
-            Session->>Redis: reset_session(chat_id)
-            Redis-->>Session: cleared_session_id
+            Session->>Postgres: get_session(chat_id, user_id)
+            Postgres-->>Session: session_id
             alt session_id existed
                 Session->>MQ: push {type: session_cleared, session_id}
+                Session->>Postgres: delete_session(chat_id, user_id) (with its tasks and waiting mark)
                 Session->>TG: sendMessage (reset notice)
             else no session existed (§8.7)
                 Session->>Session: no-op (nothing to clear/ack/notify)
             end
+            Note over Session,Postgres: clear_session_reset_trigger() once no session is waiting
         end
     end
 ```
@@ -769,27 +776,25 @@ sequenceDiagram
 ```mermaid
 sequenceDiagram
     participant Handler as message_handler (_handle_completed / _handle_error)
+    participant Postgres
     participant Redis
     participant Session as session_reset_handler
     participant TG as Telegram Bot API
     participant MQ as RabbitMQ
 
-    Handler->>Redis: delete_task_mapping(task_id, chat_id)
-    Handler->>Session: resolve_pending_reset_if_ready(chat_id)
-    Session->>Redis: get_pending_reset(chat_id)
-    alt no reset pending
-        Redis-->>Session: None
+    Handler->>Postgres: delete_task(task_id)
+    Handler->>Session: resolve_pending_reset_if_ready(chat_id, user_id)
+    Session->>Postgres: get_all_pending_reset_sessions()
+    alt this user is not waiting
         Session->>Session: no-op
     else reset pending
-        Redis-->>Session: task_id
-        Session->>Redis: has_open_tasks(chat_id)
+        Session->>Postgres: has_open_tasks(chat_id, user_id)
         alt still has open tasks
-            Redis-->>Session: True
+            Postgres-->>Session: True
             Session->>Session: no-op (keeps waiting)
         else no open tasks left
-            Redis-->>Session: False
-            Session->>Redis: clear_pending_reset(chat_id)
-            Session->>Session: _apply_session_reset(chat_id)
+            Postgres-->>Session: False
+            Session->>Session: _apply_session_reset(chat_id, user_id)
             Session->>MQ: push {type: session_cleared}
             Session->>TG: sendMessage (reset notice)
         end
@@ -802,6 +807,7 @@ sequenceDiagram
 sequenceDiagram
     participant Sweep as _pending_reset_ceiling_loop()
     participant Session as session_reset_handler
+    participant Postgres
     participant Redis
     participant PollMod as poll_response_handler
     participant TG as Telegram Bot API
@@ -809,18 +815,18 @@ sequenceDiagram
 
     loop every PENDING_RESET_SWEEP_INTERVAL_SECONDS
         Sweep->>Session: enforce_pending_reset_ceiling()
-        Session->>Redis: get_all_pending_resets()
-        Redis-->>Session: [(chat_id, task_id, created_at), ...]
-        loop each pending reset
-            alt age < PENDING_RESET_MAX_WAIT_SECONDS
-                Session->>Session: skip (still within grace period)
-            else expired
-                Session->>Redis: clear_pending_reset(chat_id)
+        Session->>Postgres: get_all_pending_reset_sessions()
+        Postgres-->>Session: [(chat_id, user_id), ...]
+        Session->>Postgres: get_session_reset_trigger()
+        alt trigger less than PENDING_RESET_MAX_WAIT_SECONDS old
+            Session->>Session: skip (still within grace period)
+        else trigger null, ahead of the current time, or too old
+            loop each waiting session
                 Session->>Redis: get_session_poll_ids(chat_id)
                 loop each still-open poll_id (defensive)
                     Session->>PollMod: stop_poll_for_reset(poll_id)
                 end
-                Session->>Session: _apply_session_reset(chat_id)
+                Session->>Session: _apply_session_reset(chat_id, user_id)
                 Session->>MQ: push {type: session_cleared}
                 Session->>TG: sendMessage (reset notice)
                 Session->>Session: log warning (force-applied)
@@ -835,22 +841,22 @@ sequenceDiagram
 sequenceDiagram
     participant Init as initialise_application()
     participant Session as session_reset_handler
+    participant Postgres
     participant Redis
     participant TG as Telegram Bot API
     participant MQ as RabbitMQ
 
     Init->>Session: resync_pending_resets()
-    Session->>Redis: get_all_pending_resets()
-    Redis-->>Session: [(chat_id, task_id, created_at), ...]
+    Session->>Postgres: get_all_pending_reset_sessions()
+    Postgres-->>Session: [(chat_id, user_id), ...]
     loop each pending reset
-        Session->>Redis: has_open_tasks(chat_id)
-        alt still open, not yet expired
-            Session->>Session: leave untouched in Redis (no TTL)
-        else still open, already expired
-            Session->>Session: _force_apply_session_reset(chat_id, task_id)
+        Session->>Postgres: has_open_tasks(chat_id, user_id)
+        alt still open, not yet due to be forced
+            Session->>Session: leave marked in Postgres
+        else still open, due to be forced (see §8.5)
+            Session->>Session: _force_apply_session_reset(chat_id, user_id)
         else no open tasks (resolvable now)
-            Session->>Redis: clear_pending_reset(chat_id)
-            Session->>Session: _apply_session_reset(chat_id)
+            Session->>Session: _apply_session_reset(chat_id, user_id)
             Session->>MQ: push {type: session_cleared}
             Session->>TG: sendMessage (reset notice)
         end
@@ -862,18 +868,19 @@ sequenceDiagram
 ```mermaid
 sequenceDiagram
     participant Session as _apply_session_reset()
-    participant Redis
+    participant Postgres
     participant MQ as RabbitMQ
     participant TG as Telegram Bot API
 
     Session->>Session: stop_draft_timer(chat_id)
-    Session->>Redis: reset_session(chat_id)
-    alt no session_id existed for chat_id
-        Redis-->>Session: None
+    Session->>Postgres: get_session(chat_id, user_id)
+    alt no session existed for the user in the chat
+        Postgres-->>Session: None
         Session->>Session: no-op (no ack, no notice)
     else session existed
-        Redis-->>Session: cleared_session_id
+        Postgres-->>Session: session_id
         Session->>MQ: push {type: session_cleared, session_id}
+        Session->>Postgres: delete_session(chat_id, user_id)
         Session->>TG: sendMessage (reset notice)
     end
 ```
@@ -886,6 +893,7 @@ sequenceDiagram
     participant MQ as RabbitMQ (Q_CHANNEL_IN)
     participant Handler as message_handler
     participant Session as session_reset_handler
+    participant Postgres
     participant Redis
     participant PollMod as poll_response_handler
     participant TG as Telegram Bot API
@@ -893,15 +901,14 @@ sequenceDiagram
     Orchestrator->>MQ: {type: bot_started} (fired unconditionally on every startup)
     MQ-->>Handler: deliver (dispatched ahead of the shared task_id gate)
     Handler->>Session: resolve_pending_resets_on_bot_started()
-    Session->>Redis: get_all_pending_resets()
-    Redis-->>Session: [(chat_id, task_id, created_at), ...]
+    Session->>Postgres: get_all_pending_reset_sessions()
+    Postgres-->>Session: [(chat_id, user_id), ...]
     loop each pending reset, unconditionally (no has_open_tasks()/expiry check)
-        Session->>Redis: clear_pending_reset(chat_id)
         Session->>Redis: get_session_poll_ids(chat_id)
         loop each still-open poll_id (defensive)
             Session->>PollMod: stop_poll_for_reset(poll_id)
         end
-        Session->>Session: _apply_session_reset(chat_id)
+        Session->>Session: _apply_session_reset(chat_id, user_id)
         Session->>MQ: push {type: session_cleared}
         Session->>TG: sendMessage (reset notice)
         Session->>Session: log info (resolved via bot_started)
@@ -992,21 +999,13 @@ sequenceDiagram
 sequenceDiagram
     participant Handler as message_handler
     participant ErrorMod as error_handling.py
-    participant Redis
     participant MQ as RabbitMQ (Q_CHANNEL_OUT)
 
-    Handler->>ErrorMod: push_tier1_delivery_failed(task_id, attempted_type, status_code, reason)
-    ErrorMod->>Redis: generate_session(task_id=task_id)
-    alt session resolution fails
-        Redis-->>ErrorMod: None
+    Handler->>ErrorMod: push_tier1_delivery_failed(task_id, session_id, attempted_type, status_code, reason)
+    ErrorMod->>MQ: push {type: delivery_failed, tier: 1, task_id, session_id, attempted_type, status_code, reason}
+    alt push fails
+        MQ-->>ErrorMod: False
         ErrorMod->>ErrorMod: log error, event dropped
-    else session resolved
-        Redis-->>ErrorMod: session_id
-        ErrorMod->>MQ: push {type: delivery_failed, tier: 1, task_id, attempted_type, status_code, reason}
-        alt push fails
-            MQ-->>ErrorMod: False
-            ErrorMod->>ErrorMod: log error, event dropped
-        end
     end
 ```
 
@@ -1107,28 +1106,27 @@ sequenceDiagram
     end
     Caller->>Caller: attempts exhausted -> log exception, return None/False
 
-    Note over Caller,Redis: has_open_tasks() specifically defaults to True (defer) on failure - never False, so an uncertain read can only delay a reset
 ```
 
-### 11.5 Per-chat lock serialising task/poll creation against session reset
+### 11.5 Per-chat lock serialising poll creation against session reset
 
 ```mermaid
 sequenceDiagram
-    participant TaskCreate as create_task_mapping() / create_poll_mapping()
+    participant PollCreate as create_poll_mapping()
     participant ResetFn as reset_session()
     participant Lock as per-chat_id Lock
     participant Redis
 
     par concurrent operations for the same chat_id
-        TaskCreate->>Lock: acquire(chat_id)
-        TaskCreate->>Redis: write task/poll + sadd into session_tasks/session_polls
-        TaskCreate->>Lock: release
+        PollCreate->>Lock: acquire(chat_id)
+        PollCreate->>Redis: write poll + sadd into session_polls
+        PollCreate->>Lock: release
     and
         ResetFn->>Lock: acquire(chat_id)
         ResetFn->>Redis: read session_tasks, delete each task, delete session
         ResetFn->>Lock: release
     end
-    Note over Lock: serialised - prevents a task/poll being written+indexed after reset_session() already read the index, escaping deletion while its index entry is destroyed regardless
+    Note over Lock: serialised - prevents a poll being written+indexed after reset_session() already read the index, escaping deletion while its index entry is destroyed regardless
 ```
 
 ---

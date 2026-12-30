@@ -12,6 +12,7 @@ Python application root is located at `bot_sanctuary/bot_sanctuary_application`.
 - Depends on RabbitMQ for internal messaging.
 - Four LLM providers are wired, each with its own credential pair: `claude` (Claude Agent SDK), `codex`/`deepseek`/`qwen` (direct REST call to each provider's own OpenAI-compatible endpoint). More than one can be configured at once. `claude` supports OAuth login via its own CLI, installed natively in the image; `codex`/`deepseek`/`qwen` are API-key-only - Codex's own OAuth path is not developed, see `CODE_TODO.md`.
 - Optionally depends on an SMTP relay for `gateway_alert` alerting - inert until configured.
+- Depends on PostgreSQL at startup - no state is stored in it yet.
 - Optionally depends on Redis for a durable, once-per-day throttle on `gateway_alert` notifications, and for crash-recovery task tracking - not a hard startup dependency.
 
 ### Project Structure
@@ -25,6 +26,7 @@ Python application root is located at `bot_sanctuary/bot_sanctuary_application`.
 - `utilities/utils_calls/` - the multi-agent "Call" model (Chat/Architect/Coder/Review/Documentation) and its handoff router.
 - `utilities/utils_queue/` - RabbitMQ connection lifecycle and inbound message dispatch.
 - `utilities/utils_smtp/` - SMTP send/test capability for alerting.
+- `utilities/utils_postgres/` - PostgreSQL connection pool lifecycle, and the queue for a full pool. Always use `request_postgres_connection()` in a `with` block.
 - `utilities/utils_redis/` - `gateway_alert` notification throttle and crash-recovery active-task tracking.
 - `utilities/utils_session/` - the per-session worker registry (`SessionWorker`).
 - `libraries/` - per-provider, per-Call persona files.
@@ -36,8 +38,12 @@ Python application root is located at `bot_sanctuary/bot_sanctuary_application`.
 
 1. Ensure `DATA_DIR`/`SESSION_DIR` exist and configure logging.
 2. Register `SIGINT`/`SIGTERM` handlers.
-3. `initialise_application()` first clears every leftover on-disk session directory (and any live LLM session anchored to one) unconditionally - see `utils_session/session_worker.py::clear_all_session_directories()` - then starts every LLM provider's own always-on service, if it has one (today, only Claude's `claude_session_service.py`, and only if Claude is configured for OAuth access - see `utils_agents/agent_interface.py::initialise_llm_services()`), runs a startup LLM credential smoke test, opens the RabbitMQ consume connection (retrying indefinitely until reachable), publishes an unconditional `bot_started` event (`{"type": "bot_started"}`, no other fields - fired on every startup regardless of cause, crash or routine redeploy alike, so `telegram_gateway` can resolve any session_reset it's still holding for this application), runs the crash-recovery sweep, starts the optional daily timed session reset schedule (`SESSION_RESET_TIME`, if configured - see "Session Reset" under Environment Variables below), then starts the background consumer thread.
+3. `initialise_application()` first clears every leftover on-disk session directory (and any live LLM session anchored to one) unconditionally - see `utils_session/session_worker.py::clear_all_session_directories()` - then starts every LLM provider's own always-on service, if it has one (today, only Claude's `claude_session_service.py`, and only if Claude is configured for OAuth access - see `utils_agents/agent_interface.py::initialise_llm_services()`), runs a startup LLM credential smoke test, opens the PostgreSQL connection pool and then the RabbitMQ consume connection (each retrying indefinitely until reachable), publishes an unconditional `bot_started` event (`{"type": "bot_started"}`, no other fields - fired on every startup regardless of cause, crash or routine redeploy alike, so `telegram_gateway` can resolve any session_reset it's still holding for this application), runs the crash-recovery sweep, starts the optional daily timed session reset schedule (`SESSION_RESET_TIME`, if configured - see "Session Reset" under Environment Variables below), then starts the background consumer thread.
 4. The main thread blocks until a shutdown signal is received.
+
+If PostgreSQL or RabbitMQ is lost after the first connection but before startup finishes, the step that failed is retried without a limit, and completed steps are not repeated.
+
+An unexpected error during startup is logged as critical with its traceback, then the application shuts down cleanly instead of crashing. It exits with code 0, and Docker Compose restarts it (`unless-stopped`).
 
 #### Runtime
 
@@ -65,12 +71,15 @@ Crash recovery for this feature relies on the unconditional `bot_started` broadc
 
 #### Shutdown
 
+On the first `SIGINT`/`SIGTERM`, the signal handler raises `ShutdownRequested` on the main thread, during startup or while it is blocked. The handler takes no lock and logs nothing, so it cannot deadlock. `main()` catches the exception, ignores later signals, logs the one received, then calls `terminate_application()`:
+
 1. Stop the timed session reset schedule, if it was ever started (harmless no-op otherwise).
-2. Stop the RabbitMQ consumer.
+2. Stop the RabbitMQ consumer, and wait up to `Q_CONSUMER_STOP_TIMEOUT` for it to finish its current message.
 3. Signal every active `SessionWorker` to finish its queued work, and wait for each (bounded by `SESSION_SHUTDOWN_TIMEOUT_SECONDS`).
 4. Stop every LLM provider's own always-on service, if it was started - deliberately after every `SessionWorker` has finished, since a worker's last turn may still be mid-call against it.
 5. Close the RabbitMQ connection.
 6. Close the Redis connection, if it was ever opened.
+7. Give current PostgreSQL requests up to `DB_QUEUE_DRAIN_SECONDS` to finish, clears the queue, then closes the connection pool.
 
 ## Getting Started
 
@@ -131,7 +140,7 @@ Exits `0` on success, `1` on failure - check the container logs either way for d
 
 ### Design Decisions
 
-- Startup RabbitMQ connection retries indefinitely rather than crash-exiting, since the container may start before RabbitMQ is ready.
+- Startup PostgreSQL and RabbitMQ connections retry indefinitely rather than crash-exiting, since the container may start before either is ready. A shutdown request ends the wait.
 - Each `SessionWorker` owns its own RabbitMQ publish connection rather than sharing one, since a pika connection/channel is not thread-safe.
 - SMTP credentials are never logged in full, only whether a value is set.
 - Redis uses a separate ACL user from `telegram_gateway`, scoped to this application's own keys.
@@ -210,6 +219,7 @@ Exits `0` on success, `1` on failure - check the container logs either way for d
 | Q_HEARTBEAT / Q_BLOCKED_CONNECTION_TIMEOUT | Pika connection-level timeouts. |
 | Q_CONSUME_RETRY_DELAY | Delay before the consumer reconnects after a connection failure. |
 | Q_CONSUME_MAX_ATTEMPTS | Retry attempts for a message before it is dropped. |
+| Q_CONSUMER_STOP_TIMEOUT | Maximum seconds to wait at shutdown for the consumer to finish its current message (default 10). |
 | Q_CONNECT_RETRY_DELAY_SECONDS | Delay between startup connection attempts while RabbitMQ is unreachable. |
 
 #### SMTP / Mailer
@@ -269,6 +279,19 @@ Exits `0` on success, `1` on failure - check the container logs either way for d
 | REDIS_HEALTH_CHECK_INTERVAL | How often the client pings the connection. |
 | REDIS_TASK_MAX_ATTEMPTS / REDIS_TASK_RETRY_DELAY | Bounded retry applied to each Redis call. |
 
+#### Postgres Connection
+
+| Variable | Purpose |
+|---------|---------|
+| DB_HOST / DB_PORT / DB_DATABASE | PostgreSQL connection target. |
+| DB_USER / DB_PASSWORD | PostgreSQL credentials, shared by both applications. |
+| DB_POOL_MIN_CONN / DB_POOL_MAX_CONN | Connections kept open, and the most in use at once (default 5 and 20). Further requests wait in a queue. |
+| DB_POOL_MAX_RETRY | Stale connections replaced before acquiring one fails (default 5). Keep it at least equal to DB_POOL_MIN_CONN. |
+| DB_QUEUE_TIMEOUT_SECONDS | Longest wait in the queue before a request fails (default 30). |
+| DB_QUEUE_DRAIN_SECONDS | Time given to current requests at shutdown before the queue is cleared (default 5). |
+| DB_CONNECT_TIMEOUT_SECONDS | Limit on one connection attempt. |
+| DB_CONNECT_RETRY_DELAY_SECONDS | Delay between startup connection attempts while PostgreSQL is unreachable. |
+
 ## Project Architecture
 
 ```mermaid
@@ -282,7 +305,8 @@ flowchart TD
         Init --> SessionWipe["clear_all_session_directories() - wipes every leftover SESSION_DIR entry + terminates any live LLM session anchored to one"]
         SessionWipe --> LLMServices["initialise_llm_services() - starts each provider's own always-on service, if any (today, Claude's claude_session_service.py, gated on OAuth)"]
         LLMServices --> LLMTest["test_llm_tokens() - smoke test per configured provider"]
-        LLMTest --> RMQ["initialise_rabbitmq_connection() - retries until reachable"]
+        LLMTest --> PG["initialise_postgres_connection() - retries until reachable"]
+        PG --> RMQ["initialise_rabbitmq_connection() - retries until reachable"]
         RMQ --> BotStarted["_push_bot_started() - publish {type: bot_started}, best-effort"]
         BotStarted --> Resync["resync_orphaned_sessions() - request session_reset per orphaned session"]
         Resync --> Schedule["start_session_reset_schedule() - no-op unless SESSION_RESET_TIME is set"]
@@ -345,18 +369,20 @@ flowchart TD
 
     Schedule -.->|daily at SESSION_RESET_TIME| RS1
 
-    Block -- "SIGINT/SIGTERM" --> Term["terminate_application()"]
+    Block -- "SIGINT/SIGTERM -> ShutdownRequested" --> Term["terminate_application()"]
     Term --> S0["stop_session_reset_schedule() - harmless no-op if never started"]
     S0 --> S1["stop_queue_consumer()"]
     S1 --> S1b["shutdown_all_session_workers()"]
     S1b --> S1c["terminate_llm_services() - stops each provider's own always-on service, if started"]
     S1c --> S2["close_rabbitmq_connection()"]
     S2 --> S3["close_redis_connection()"]
-    S3 --> Exit(["Process exit"])
+    S3 --> S4["close_postgres_connection()"]
+    S4 --> Exit(["Process exit"])
 
     RMQ -.->|depends on| RabbitMQ[("RabbitMQ")]
     LLMTest -.->|depends on| Claude[("LLM providers")]
     LLMServices -.->|depends on| Claude
     GA4 -.->|depends on, optional| SMTP[("SMTP relay")]
+    PG -.->|depends on| Postgres[("PostgreSQL")]
     GA1 -.->|depends on, optional| Redis[("Redis")]
 ```

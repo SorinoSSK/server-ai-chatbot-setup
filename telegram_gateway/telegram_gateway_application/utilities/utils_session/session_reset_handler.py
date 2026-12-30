@@ -22,20 +22,14 @@
 import logging
 import threading
 
-from ...config import settings
-from ..utilities import application_time_diff
-from ..utils_redis.database import (
-    has_open_tasks,
-    set_pending_reset,
-    get_pending_reset,
-    clear_pending_reset,
-    get_all_pending_resets,
-    get_all_session_chat_ids,
-    get_session_poll_ids,
-    reset_session,
-    get_task_mapping,
-    delete_task_mapping
-)
+from psycopg2 import OperationalError
+
+from ...config import ChatUser, settings
+from ..utilities import application_time
+from ..utils_postgres.persistent import get_session_reset_trigger, update_session_reset_trigger, clear_session_reset_trigger
+from ..utils_postgres.user_session import get_all_pending_reset_sessions, update_session_pending_reset, get_session, delete_session
+from ..utils_postgres.user_task import get_chat_id, delete_task, has_open_tasks
+from ..utils_redis.database import get_session_poll_ids
 from ..utils_telegram.gateway_outbound import send_message
 from ..utils_telegram.utilities.image_draft_handler import stop_draft_timer
 from ..utils_telegram.utilities.poll_response_handler import stop_poll_for_reset
@@ -49,13 +43,6 @@ logger = logging.getLogger(__name__)
 # A single fixed value, set directly here rather than chosen/generated per-send.
 RESET_NOTICE_MESSAGE: str = f"Looks like {settings.TELEGRAM_BOT_NAME} got a little refresh... let's start fresh."
 
-# Stored as a pending reset's task_id for every chat swept into a broad session_reset that isn't
-# the one (if any) that actually triggered it - see handle_session_reset_request(). A fixed,
-# non-empty sentinel rather than a bare None, so a stored pending reset's task_id is never itself
-# None - only ever absent entirely - keeping get_pending_reset()'s None return unambiguous. Never
-# collides with a real task_id, since those are always uuid4 hex values.
-SYSTEM_TRIGGERED_TASK_ID: str = "system_triggered"
-
 # Signals the background loop started by start_pending_reset_ceiling_sweep() to stop.
 _ceiling_sweep_stop_event = threading.Event()
 _ceiling_sweep_thread: threading.Thread | None = None
@@ -64,14 +51,14 @@ _ceiling_sweep_thread: threading.Thread | None = None
 
 def _push_session_cleared(chat_id: int, session_id: str) -> bool:
     """
-    Pushes a session_cleared event - the orchestrator's confirmation that a specific session_id is gone on the gateway side.
+    Pushes a session_cleared event - tells the orchestrator that the gateway is clearing a specific session_id.
 
     Args:
         chat_id (int):
             Used only to identify the chat in this function's own log lines - not part of the outbound payload.
 
         session_id (str):
-            The session_id that was just cleared.
+            The session_id being cleared.
 
     Returns:
         bool:
@@ -96,13 +83,16 @@ def _push_session_cleared(chat_id: int, session_id: str) -> bool:
         logger.info(f"Pushed session_cleared event for chat_id={chat_id} (session_id={session_id}).")
         return True
 
-def push_session_clear_request(task_id: str, chat_id: int) -> bool:
+def push_session_clear_request(task_id: str, session_id: str, chat_id: int) -> bool:
     """
     Pushes a session_clear_request event - the admin-triggered request for the orchestrator to begin a global session reset.
 
     Args:
         task_id (str):
             The task_id minted for the triggering admin command - see utils_telegram/gateway_inbound.py. Echoed back on the orchestrator's own session_reset once accepted.
+
+        session_id (str):
+            The requesting session - echoed back if the orchestrator rejects the request.
 
         chat_id (int):
             The requesting admin's chat_id - used only in this function's own log lines, not part of the outbound payload.
@@ -119,6 +109,7 @@ def push_session_clear_request(task_id: str, chat_id: int) -> bool:
 
     payload = {
         "task_id": task_id,
+        "session_id": session_id,
         "type": "session_clear_request"
     }
 
@@ -150,39 +141,45 @@ def _send_reset_notice(chat_id: int) -> None:
     else:
         send_message(chat_id, RESET_NOTICE_MESSAGE)
 
-def _apply_session_reset(chat_id: int) -> None:
+def _apply_session_reset(chat_id: int, user_id: int) -> None:
     """
-    Applies a session reset for chat_id - the single place a reset actually takes effect.
+    Applies a session reset for a user in a chat - the single place a reset actually takes effect.
 
     Args:
         chat_id (int)
+
+        user_id (int)
 
     Returns:
         None
 
     Notes:
-        - Stops the chat's draft keep-alive timer before clearing Redis state, since a Redis write alone cannot stop an in-memory timer.
+        - Deleting the session also deletes its tasks and its waiting mark, so a crash before that repeats the reset instead of losing it.
+        - The orchestrator is told before the session is deleted, so a connection lost during the delete cannot lose the session_id. It may be told twice.
         - The orchestrator ack and chat notice only fire if there was actually a session to clear.
         - The single function every reset path (immediate, deferred/resolved, crash recovery, force-applied) ultimately calls to take effect.
     """
     stop_draft_timer(chat_id)
 
-    cleared_session_id = reset_session(chat_id)
-    if cleared_session_id:
-        _push_session_cleared(chat_id, cleared_session_id)
+    session_id = get_session(chat_id, user_id)
+    if session_id:
+        _push_session_cleared(chat_id, session_id)
+        delete_session(chat_id, user_id)
         _send_reset_notice(chat_id)
 
-def _force_apply_session_reset(chat_id: int, task_id: str | None) -> None:
+    if not get_all_pending_reset_sessions():
+        clear_session_reset_trigger()
+
+def _force_apply_session_reset(chat_id: int, user_id: int) -> None:
     """
-    Force-applies a session reset for a chat whose deferred reset has exceeded PENDING_RESET_MAX_WAIT_SECONDS.
+    Force-applies a session reset for a user in a chat whose deferred reset must no longer wait - see _is_forced_reset_due().
 
     Used as the backstop when the natural completion path (resolve_pending_reset_if_ready()) never fires for one of the chat's open task_id(s).
 
     Args:
         chat_id (int)
 
-        task_id (str | None):
-            The task_id originally stored against the pending reset, if any - logged for traceability only.
+        user_id (int)
 
     Returns:
         None
@@ -193,40 +190,35 @@ def _force_apply_session_reset(chat_id: int, task_id: str | None) -> None:
     for poll_id in get_session_poll_ids(chat_id):
         stop_poll_for_reset(poll_id)
 
-    _apply_session_reset(chat_id)
+    _apply_session_reset(chat_id, user_id)
     logger.warning(
-        f"Force-applied session_reset for chat_id={chat_id} (task_id={task_id}) - pending longer than "
-        f"PENDING_RESET_MAX_WAIT_SECONDS={settings.PENDING_RESET_MAX_WAIT_SECONDS}s with no "
-        f"completed/error ever arriving for its open task(s)."
+        f"Force-applied session_reset for chat_id={chat_id}, user_id={user_id} - its trigger time is missing, ahead of the clock, "
+        f"or older than PENDING_RESET_MAX_WAIT_SECONDS={settings.PENDING_RESET_MAX_WAIT_SECONDS}s."
     )
 
-def _defer_or_apply_reset(chat_id: int, task_id: str | None) -> None:
+def _defer_or_apply_reset(chat_id: int, user_id: int) -> None:
     """
-    Defers a session reset for a chat while it has an open task, or applies it immediately if not.
+    Defers a session reset for a user in a chat while the user has an open task there, or applies it immediately if not.
 
-    The one per-chat decision every session_reset ultimately reduces to, shared by handle_session_reset_request()'s sweep across every chat it holds a session for.
+    The one per-session decision every session_reset ultimately reduces to, shared by handle_session_reset_request()'s sweep across every session it holds.
 
     Args:
         chat_id (int)
 
-        task_id (str | None):
-            Stored against a deferred reset for traceability only - readiness is decided purely by whether the chat still has an open task.
-            Passed as SYSTEM_TRIGGERED_TASK_ID, never a bare None, for every chat that isn't the one that actually triggered this reset - see handle_session_reset_request().
+        user_id (int)
 
     Returns:
         None
 
     Notes:
         - Idempotent - safe to call repeatedly for the same chat across arrivals, whether the chat is already clear or already correctly deferred.
-        - Clears any existing pending-reset entry before applying immediately, as a defensive guard against leaving a stale entry behind.
+        - Deferring needs no write, since the session has already been marked as waiting.
     """
-    if has_open_tasks(chat_id):
-        set_pending_reset(chat_id, task_id)
-        logger.info(f"Deferred session_reset for chat_id={chat_id} (task_id={task_id}) - an in-flight task is still open.")
+    if has_open_tasks(chat_id, user_id):
+        logger.info(f"Deferred session_reset for chat_id={chat_id}, user_id={user_id} - an in-flight task is still open.")
     else:
-        clear_pending_reset(chat_id)
-        _apply_session_reset(chat_id)
-        logger.info(f"Applied session_reset immediately for chat_id={chat_id} (task_id={task_id}) - no in-flight task was open.")
+        _apply_session_reset(chat_id, user_id)
+        logger.info(f"Applied session_reset immediately for chat_id={chat_id}, user_id={user_id} - no in-flight task was open.")
 
 def handle_session_reset_request(task_id: str | None) -> None:
     """
@@ -236,7 +228,7 @@ def handle_session_reset_request(task_id: str | None) -> None:
 
     Args:
         task_id (str | None):
-            The task_id the session_reset instruction arrived on, if any - resolved to a chat_id via its existing task mapping, and closed out exactly like a completed/error would.
+            The task_id the session_reset instruction arrived on, if any - resolved to a chat_id via get_chat_id(), and closed out exactly like a completed/error would.
             Absent when the orchestrator triggered the reset itself rather than a user.
 
     Returns:
@@ -246,69 +238,81 @@ def handle_session_reset_request(task_id: str | None) -> None:
         - No whitelist check is performed here - an inbound session_reset always originates from the orchestrator itself, never directly from a chat; the whitelist governing who may trigger one is enforced upstream, at command detection.
         - Idempotent - safe to re-run on every arrival.
         - No user-facing message is sent while a reset is only deferred - a chat only hears about a reset once it has actually taken effect.
-        - Every chat swept below that isn't the triggering one is deferred/applied with SYSTEM_TRIGGERED_TASK_ID rather than a bare None, keeping a stored pending reset's task_id unambiguous - see resolve_pending_reset_if_ready().
+        - The trigger time is stored before any session is marked, since a waiting session without one is force-applied.
     """
-    triggering_chat_id = None
-
     if not task_id:
         logger.info("Received a session_reset with no task_id - bot_sanctuary triggered this itself (not user-initiated), nothing to close. Proceeding straight to the broad sweep.")
     else:
-        mapping = get_task_mapping(task_id)
-        if mapping is None:
-            logger.error(f"No task mapping found for task_id={task_id} while closing the triggering task for a session_reset - it may have already expired. Proceeding to the broad sweep regardless.")
+        triggering_chat = get_chat_id(task_id)
+        if triggering_chat is None:
+            logger.error(f"No task found for task_id={task_id} while closing the triggering task for a session_reset - it may have already expired. Proceeding to the broad sweep regardless.")
         else:
-            triggering_chat_id = mapping.get("chat_id")
-            if not delete_task_mapping(task_id, triggering_chat_id):
-                logger.error(f"Failed to delete task mapping for task_id={task_id} (chat_id={triggering_chat_id}) while closing a session_reset's triggering task.")
+            if delete_task(task_id) is None:
+                logger.error(f"Failed to delete task for task_id={task_id} (chat_id={triggering_chat.chat_id}) while closing a session_reset's triggering task.")
             else:
-                logger.info(f"Closed triggering task_id={task_id} for chat_id={triggering_chat_id} - this session_reset doubles as its completion signal.")
+                logger.info(f"Closed triggering task_id={task_id} for chat_id={triggering_chat.chat_id} - this session_reset doubles as its completion signal.")
 
-    for chat_id in get_all_session_chat_ids():
-        _defer_or_apply_reset(chat_id, task_id if chat_id == triggering_chat_id else SYSTEM_TRIGGERED_TASK_ID)
+    # A session_reset applies to every session.
+    update_session_reset_trigger()
+    update_session_pending_reset(True)
 
-def resolve_pending_reset_if_ready(chat_id: int) -> None:
+    for chat in get_all_pending_reset_sessions():
+        _defer_or_apply_reset(chat.chat_id, chat.user_id)
+
+def resolve_pending_reset_if_ready(chat_id: int, user_id: int) -> None:
     """
-    Applies a deferred session reset for chat_id the moment its last open task_id has cleared.
+    Applies a user's deferred session reset in a chat the moment the user's last open task_id there has cleared.
 
     Args:
         chat_id (int)
+
+        user_id (int)
 
     Returns:
         None
 
     Notes:
-        - Intended to be called after a task's completed/error mapping has already been deleted, so the chat's open-task state reflects that removal.
-        - No-op if no reset is currently pending for the chat, or if another task is still open.
-        - Relies on a stored pending reset never actually carrying a None task_id - handle_session_reset_request() always writes either a real task_id or SYSTEM_TRIGGERED_TASK_ID, so a None return here can only mean no reset is pending at all.
+        - Intended to be called after a task's completed/error mapping has already been deleted, so the user's open-task state reflects that removal.
+        - No-op if no reset is currently pending for the user, or if another task is still open.
+        - A lost PostgreSQL connection is logged, not raised, so the message being handled is not processed again. The session stays marked, and _enforce_pending_reset_ceiling() or the next startup resets it.
     """
-    if get_pending_reset(chat_id) is None:
-        return
-    elif has_open_tasks(chat_id):
-        return
-    else:
-        clear_pending_reset(chat_id)
-        _apply_session_reset(chat_id)
-        logger.info(f"Resolved deferred session_reset for chat_id={chat_id} - its last open task has completed.")
+    try:
+        if ChatUser(chat_id=chat_id, user_id=user_id) not in get_all_pending_reset_sessions():
+            return
+        elif has_open_tasks(chat_id, user_id):
+            return
+        else:
+            _apply_session_reset(chat_id, user_id)
+            logger.info(f"Resolved deferred session_reset for chat_id={chat_id}, user_id={user_id} - its last open task has completed.")
+    except OperationalError:
+        logger.exception(f"Failed to resolve deferred session_reset for chat_id={chat_id}, user_id={user_id}. It stays pending.")
 
-def _is_pending_reset_expired(created_at: float) -> bool:
+def _is_forced_reset_due() -> bool:
     """
-    Checks whether a pending reset's age has exceeded PENDING_RESET_MAX_WAIT_SECONDS.
+    Checks whether sessions waiting to be reset must be reset now, even with a task still open.
 
     Args:
-        created_at (float):
-            The pending reset's creation time (application_time().timestamp(), as stored by set_pending_reset()).
+        None
 
     Returns:
         bool:
-            True if it's been pending at least PENDING_RESET_MAX_WAIT_SECONDS; otherwise False.
+            True if the trigger time is missing, ahead of the current time, or at least PENDING_RESET_MAX_WAIT_SECONDS old; otherwise False.
+
+    Notes:
+        - List the waiting sessions before calling this, so a reset that starts in between is not mistaken for one without a trigger time.
     """
-    return application_time_diff(created_at) >= settings.PENDING_RESET_MAX_WAIT_SECONDS
+    trigger = get_session_reset_trigger()
+    if trigger is None:
+        return True
+    else:
+        now = application_time()
+        return now < trigger or (now - trigger).total_seconds() >= settings.PENDING_RESET_MAX_WAIT_SECONDS
 
 def resync_pending_resets() -> None:
     """
-    Sweeps every deferred session_reset left in Redis on startup.
+    Sweeps every deferred session_reset left in PostgreSQL on startup.
 
-    Applies any that became resolvable while the gateway was down, and force-applies any that has already exceeded PENDING_RESET_MAX_WAIT_SECONDS regardless.
+    Applies any that became resolvable while the gateway was down, and force-applies the rest if they must no longer wait - see _is_forced_reset_due().
 
     Args:
         None
@@ -318,21 +322,19 @@ def resync_pending_resets() -> None:
 
     Notes:
         - Intended to be called once on startup, after the draft/poll orphan sweeps have both completed, so open-task state reflects their outcome.
-        - An entry still genuinely in flight, but not yet expired, is left untouched in Redis and is picked up later by resolve_pending_reset_if_ready() or the periodic ceiling sweep, whichever comes first.
+        - An entry still genuinely in flight, but not yet due to be forced, is left marked and is picked up later by resolve_pending_reset_if_ready() or the periodic ceiling sweep, whichever comes first.
     """
-    for chat_id, task_id, created_at in get_all_pending_resets():
-        if has_open_tasks(chat_id):
-            if _is_pending_reset_expired(created_at):
-                clear_pending_reset(chat_id)
-                _force_apply_session_reset(chat_id, task_id)
+    for chat in get_all_pending_reset_sessions():
+        if has_open_tasks(chat.chat_id, chat.user_id):
+            if _is_forced_reset_due():
+                _force_apply_session_reset(chat.chat_id, chat.user_id)
         else:
-            clear_pending_reset(chat_id)
-            _apply_session_reset(chat_id)
-            logger.info(f"Resynced deferred session_reset for chat_id={chat_id} (task_id={task_id}) on startup - its task had already completed.")
+            _apply_session_reset(chat.chat_id, chat.user_id)
+            logger.info(f"Resynced deferred session_reset for chat_id={chat.chat_id}, user_id={chat.user_id} on startup - its task had already completed.")
 
 def _enforce_pending_reset_ceiling() -> None:
     """
-    Force-applies every deferred session_reset that has exceeded PENDING_RESET_MAX_WAIT_SECONDS.
+    Force-applies every deferred session_reset once it must no longer wait - see _is_forced_reset_due().
 
     The backstop against a task that is never going to naturally complete, regardless of the cause.
 
@@ -346,12 +348,10 @@ def _enforce_pending_reset_ceiling() -> None:
         - Runs regardless of whether the chat's task_id(s) are still technically open.
         - Intended to be called periodically - see start_pending_reset_ceiling_sweep().
     """
-    for chat_id, task_id, created_at in get_all_pending_resets():
-        if not _is_pending_reset_expired(created_at):
-            continue
-        else:
-            clear_pending_reset(chat_id)
-            _force_apply_session_reset(chat_id, task_id)
+    pending_chats = get_all_pending_reset_sessions()
+    if pending_chats and _is_forced_reset_due():
+        for chat in pending_chats:
+            _force_apply_session_reset(chat.chat_id, chat.user_id)
 
 def resolve_pending_resets_on_bot_started() -> None:
     """
@@ -370,14 +370,12 @@ def resolve_pending_resets_on_bot_started() -> None:
         - Also closes any lingering open poll for each resolved chat, since a restart is entirely the orchestrator's own concern - the gateway still owns closing out its own Telegram-side poll state.
         - resync_pending_resets()/_enforce_pending_reset_ceiling() remain the fallback for whatever a lost bot_started event doesn't cover.
     """
-    for chat_id, task_id, _ in get_all_pending_resets():
-        clear_pending_reset(chat_id)
-
-        for poll_id in get_session_poll_ids(chat_id):
+    for chat in get_all_pending_reset_sessions():
+        for poll_id in get_session_poll_ids(chat.chat_id):
             stop_poll_for_reset(poll_id)
 
-        _apply_session_reset(chat_id)
-        logger.info(f"Resolved deferred session_reset for chat_id={chat_id} (task_id={task_id}) via bot_started - bot_sanctuary restarted, so nothing further was ever coming for it.")
+        _apply_session_reset(chat.chat_id, chat.user_id)
+        logger.info(f"Resolved deferred session_reset for chat_id={chat.chat_id}, user_id={chat.user_id} via bot_started - bot_sanctuary restarted, so nothing further was ever coming for it.")
 
 def _pending_reset_ceiling_loop() -> None:
     """
@@ -388,9 +386,15 @@ def _pending_reset_ceiling_loop() -> None:
 
     Returns:
         None
+
+    Notes:
+        - An error is logged and the sweep tried again on the next round, so the loop only ends when stopped.
     """
     while not _ceiling_sweep_stop_event.wait(settings.PENDING_RESET_SWEEP_INTERVAL_SECONDS):
-        _enforce_pending_reset_ceiling()
+        try:
+            _enforce_pending_reset_ceiling()
+        except Exception:
+            logger.exception("Failed to check for pending session resets. Trying again on the next round.")
 
 def start_pending_reset_ceiling_sweep() -> None:
     """
