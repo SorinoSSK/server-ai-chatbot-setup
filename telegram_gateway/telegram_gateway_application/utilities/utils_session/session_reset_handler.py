@@ -27,9 +27,9 @@ from psycopg2 import OperationalError
 from ...config import ChatUser, settings
 from ..utilities import application_time
 from ..utils_postgres.persistent import get_session_reset_trigger, update_session_reset_trigger, clear_session_reset_trigger
+from ..utils_postgres.user_poll import get_session_polls
 from ..utils_postgres.user_session import get_all_pending_reset_sessions, update_session_pending_reset, get_session, delete_session
 from ..utils_postgres.user_task import get_chat_id, delete_task, has_open_tasks
-from ..utils_redis.database import get_session_poll_ids
 from ..utils_telegram.gateway_outbound import send_message
 from ..utils_telegram.utilities.image_draft_handler import stop_draft_timer
 from ..utils_telegram.utilities.poll_response_handler import stop_poll_for_reset
@@ -155,6 +155,7 @@ def _apply_session_reset(chat_id: int, user_id: int) -> None:
 
     Notes:
         - Deleting the session also deletes its tasks, its draft and its waiting mark, so a crash before that repeats the reset instead of losing it.
+        - The session's open polls are closed first, since closing one on Telegram needs the message_id that is deleted with the session.
         - The orchestrator is told before the session is deleted, so a connection lost during the delete cannot lose the session_id. It may be told twice.
         - The orchestrator ack and chat notice only fire if there was actually a session to clear.
         - The single function every reset path (immediate, deferred/resolved, crash recovery, force-applied) ultimately calls to take effect.
@@ -163,6 +164,9 @@ def _apply_session_reset(chat_id: int, user_id: int) -> None:
 
     session_id = get_session(chat_id, user_id)
     if session_id:
+        for poll in get_session_polls(session_id):
+            stop_poll_for_reset(poll.poll_id)
+
         _push_session_cleared(chat_id, session_id)
         delete_session(chat_id, user_id)
         _send_reset_notice(chat_id)
@@ -183,13 +187,7 @@ def _force_apply_session_reset(chat_id: int, user_id: int) -> None:
 
     Returns:
         None
-
-    Notes:
-        - Closes out any poll still open for the chat first, defensively, in case PENDING_RESET_MAX_WAIT_SECONDS is ever configured shorter than a poll's own maximum lifetime.
     """
-    for poll_id in get_session_poll_ids(chat_id):
-        stop_poll_for_reset(poll_id)
-
     _apply_session_reset(chat_id, user_id)
     logger.warning(
         f"Force-applied session_reset for chat_id={chat_id}, user_id={user_id} - its trigger time is missing, ahead of the clock, "
@@ -367,13 +365,9 @@ def resolve_pending_resets_on_bot_started() -> None:
 
     Notes:
         - Unconditional and immediate for every currently pending reset - unlike resync_pending_resets()/_enforce_pending_reset_ceiling(), there is no open-task or expiry check here at all.
-        - Also closes any lingering open poll for each resolved chat, since a restart is entirely the orchestrator's own concern - the gateway still owns closing out its own Telegram-side poll state.
         - resync_pending_resets()/_enforce_pending_reset_ceiling() remain the fallback for whatever a lost bot_started event doesn't cover.
     """
     for chat in get_all_pending_reset_sessions():
-        for poll_id in get_session_poll_ids(chat.chat_id):
-            stop_poll_for_reset(poll_id)
-
         _apply_session_reset(chat.chat_id, chat.user_id)
         logger.info(f"Resolved deferred session_reset for chat_id={chat.chat_id}, user_id={chat.user_id} via bot_started - bot_sanctuary restarted, so nothing further was ever coming for it.")
 

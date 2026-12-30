@@ -12,7 +12,7 @@
 # Notes       :
 #   - Uses Telegram's getUpdates long polling method, not webhooks.
 #   - Updates missing a chat_id/user_id, or from a chat not in TELEGRAM_ALLOWED_CHAT_IDS, are skipped (unauthorised chats get one reply - see utils_gatekeeper/gatekeeper.py).
-#   - poll_answer updates carry no chat_id of their own and are routed separately - see _handle_poll_answer() - correlating instead via the poll's own Redis mapping (see utils_telegram/utilities/poll_response_handler.py).
+#   - poll_answer updates carry no chat_id of their own and are routed separately - see _handle_poll_answer() - correlating instead via the poll_id saved in PostgreSQL (see utils_telegram/utilities/poll_response_handler.py).
 #   - Captionless media is staged as a draft in PostgreSQL (see utils_postgres/user_draft.py) until a text update finalises it, or it times out - see utilities/image_draft_handler.py.
 #   - Captioned media (caption non-blank after strip) never creates a draft and is checked before the pending-draft check, so it is pushed as its own task even while a draft is pending (the draft stays pending). An edited_message carrying a caption is ignored.
 #   - Only one pending draft per session at a time.

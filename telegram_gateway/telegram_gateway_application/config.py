@@ -57,6 +57,37 @@ class Draft:
     media_type: str
     media_url: str
 
+@dataclass(frozen=True)
+class Poll:
+    """
+    An open poll and its latest answer.
+
+    Attributes:
+        poll_id (str):
+            Telegram's ID of the poll.
+
+        session_id (str):
+            Session the poll was sent for.
+
+        chat_id (int):
+            Telegram chat the poll was sent in.
+
+        task_id (str):
+            Task the poll was sent for.
+
+        message_id (int):
+            Telegram message holding the poll, needed to close it.
+
+        option_ids (list[int]):
+            Options currently selected; empty until someone answers.
+    """
+    poll_id: str
+    session_id: str
+    chat_id: int
+    task_id: str
+    message_id: int
+    option_ids: list[int]
+
 class Settings:
     """
     Loads and holds every environment-driven setting the application depends on.
@@ -160,7 +191,7 @@ class Settings:
         DEFAULT_POLL_DEBOUNCE_INITIAL_SECONDS                   = 10   # 10 sec debounce after the first answer
         DEFAULT_POLL_DEBOUNCE_SUBSEQUENT_SECONDS                = 10   # 10 sec debounce after every answer thereafter
         DEFAULT_POLL_GLOBAL_CAP_SECONDS                         = 480  # 8 min hard ceiling from poll creation (Telegram's own open_period/close_date maxes at 600s)
-        DEFAULT_POLL_MAPPING_TTL_SECONDS                        = 600  # Redis-side backstop, slightly beyond the hard cap
+        DEFAULT_POLL_MAPPING_TTL_SECONDS                        = 600  # how long a poll is kept in PostgreSQL, slightly beyond the hard cap
         self.TELEGRAM_POLL_ANONYMOUS                            = get_env_bool("TELEGRAM_POLL_ANONYMOUS", DEFAULT_TELEGRAM_POLL_ANONYMOUS)
         self.POLL_TIMEOUT_SECONDS                               = get_env_int("POLL_TIMEOUT_SECONDS", DEFAULT_POLL_TIMEOUT_SECONDS)
         self.POLL_DEBOUNCE_INITIAL_SECONDS                      = get_env_int("POLL_DEBOUNCE_INITIAL_SECONDS", DEFAULT_POLL_DEBOUNCE_INITIAL_SECONDS)
@@ -198,8 +229,8 @@ class Settings:
         self.PENDING_RESET_MAX_WAIT_SECONDS                     = get_env_int("PENDING_RESET_MAX_WAIT_SECONDS", DEFAULT_PENDING_RESET_MAX_WAIT_SECONDS)
         self.PENDING_RESET_SWEEP_INTERVAL_SECONDS               = get_env_int("PENDING_RESET_SWEEP_INTERVAL_SECONDS", DEFAULT_PENDING_RESET_SWEEP_INTERVAL_SECONDS)
 
-        # Expired task and draft clean-up
-        DEFAULT_TASK_RESET_INTERVAL_SECONDS                     = 3600   # how often expired tasks and drafts are cleared (1h)
+        # Expired task, draft and poll clean-up
+        DEFAULT_TASK_RESET_INTERVAL_SECONDS                     = 3600   # how often expired tasks, drafts and polls are cleared (1h)
         self.TASK_RESET_INTERVAL_SECONDS                        = get_env_int("TASK_RESET_INTERVAL_SECONDS", DEFAULT_TASK_RESET_INTERVAL_SECONDS)
 
         # Event types Telegram is asked to deliver - restricts what getUpdates returns server-side (does not filter by chat).

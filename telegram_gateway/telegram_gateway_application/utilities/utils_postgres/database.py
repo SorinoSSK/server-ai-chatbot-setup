@@ -427,6 +427,16 @@ def initialise_database() -> None:
                     expires_at TIMESTAMPTZ NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS gateway_polls (
+                    poll_id TEXT PRIMARY KEY,
+                    session_id UUID NOT NULL REFERENCES gateway_sessions (session_id) ON DELETE CASCADE,
+                    task_id UUID NOT NULL,
+                    message_id BIGINT NOT NULL,
+                    option_ids INTEGER[] NOT NULL DEFAULT '{}',
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                    expires_at TIMESTAMPTZ NOT NULL
+                );
+
                 -- There should only be one row in this table at any point in time.
                 CREATE TABLE IF NOT EXISTS gateway_persistent (
                     session_reset_trigger TIMESTAMPTZ

@@ -12,8 +12,8 @@ telegram_gateway/telegram_gateway_application
 - Python 3.12 (`python:3.12.4-slim` base image)
 - Runs as a Docker container on the project's isolated bridge network (`chatbot-app-network`)
 - Depends on RabbitMQ for internal messaging (see `utils_queue/queue.py`)
-- Depends on PostgreSQL for session/task/draft state (see `utils_postgres/`) and on Redis for poll and alert state (see `utils_redis/database.py`)
-- Depends on PostgreSQL at startup (see `utils_postgres/database.py`) - its tables are created at startup, but state is still kept in Redis
+- Depends on PostgreSQL for session/task/draft/poll state (see `utils_postgres/`) - its tables are created at startup
+- Depends on Redis for the alert state only (see `utils_redis/database.py`)
 - Depends on the Telegram Bot API via a bot token (see `utils_telegram/`)
 
 ### Project Structure
@@ -25,8 +25,8 @@ telegram_gateway/telegram_gateway_application
 - `utilities/utils_gatekeeper/` - tracks repeated access attempts from unauthorised chats.
 - `utilities/utils_queue/` - RabbitMQ connection lifecycle, inbound message dispatch, and delivery-failure reporting.
 - `utilities/utils_postgres/` - PostgreSQL connection pool lifecycle, and the queue for a full pool. Always use `request_postgres_connection()` in a `with` block.
-- `utilities/utils_redis/` - Redis connection lifecycle and poll/alert state storage.
-- `utilities/utils_session/` - graceful `session_reset` handling: per-chat defer-until-idle sweep, crash-recovery resync, a bounded force-apply ceiling, orchestrator ack, the chat-facing reset notice, and `bot_started` reconciliation. `task_reset_handler.py` clears expired tasks on a schedule.
+- `utilities/utils_redis/` - Redis connection lifecycle and alert state storage.
+- `utilities/utils_session/` - graceful `session_reset` handling: per-chat defer-until-idle sweep, crash-recovery resync, a bounded force-apply ceiling, orchestrator ack, the chat-facing reset notice, and `bot_started` reconciliation. `task_reset_handler.py` clears expired tasks, drafts and polls on a schedule.
 - `utilities/utils_telegram/` - Telegram Bot API integration: inbound long-polling (`gateway_inbound.py`, which also detects the admin global-reset command and enforces its whitelist) and outbound sends (`gateway_outbound.py`), with supporting behaviours (typing indicator, draft keep-alive, poll debounce, inline keyboard buttons, Markdown-to-HTML conversion) under `utils_telegram/utilities/`.
 - `data/logs/` - runtime log output (rotating daily, see Logging below).
 
@@ -39,13 +39,13 @@ telegram_gateway/telegram_gateway_application
 3. Calls `initialise_application()` (`utilities/initialise.py`), which:
    - Opens the PostgreSQL connection pool, retrying until it is reachable.
    - Opens the RabbitMQ publish and consume connections.
-   - Creates the `gateway_sessions`, `gateway_tasks`, `gateway_drafts` and `gateway_persistent` tables if they do not exist (`initialise_database()`, `utils_postgres/database.py`). `gateway_persistent` always holds a single row, inserted as null if the table is empty. PostgreSQL generates every `session_id` and `task_id`. Polls still use Redis.
+   - Creates the `gateway_sessions`, `gateway_tasks`, `gateway_drafts`, `gateway_polls` and `gateway_persistent` tables if they do not exist (`initialise_database()`, `utils_postgres/database.py`). `gateway_persistent` always holds a single row, inserted as null if the table is empty. PostgreSQL generates every `session_id` and `task_id`.
    - Starts the RabbitMQ consumer on its own background thread.
    - Opens the Redis connection.
-   - Sweeps PostgreSQL for any draft (`close_orphaned_drafts()`) and Redis for any poll (`close_orphaned_polls()`) left behind by a previous run - each is closed out immediately, since their in-memory timers don't survive a restart.
+   - Sweeps PostgreSQL for any draft (`close_orphaned_drafts()`) and poll (`close_orphaned_polls()`) left behind by a previous run - each is closed out immediately, since their in-memory timers don't survive a restart. A poll that already has a timer was sent by this run and is left open.
    - Resyncs any deferred `session_reset` that became resolvable while the gateway was down (`resync_pending_resets()`, `utils_session/session_reset_handler.py`) - run only after the two sweeps above have both completed.
    - Starts the periodic `PENDING_RESET_MAX_WAIT_SECONDS` backstop sweep (`start_pending_reset_ceiling_sweep()`) - see "`session_reset`" under Response Queue Message Payloads below.
-   - Starts the hourly clean-up of expired tasks (`start_task_reset()`, `utils_session/task_reset_handler.py`).
+   - Starts the hourly clean-up of expired tasks, drafts and polls (`start_task_reset()`, `utils_session/task_reset_handler.py`).
    - Starts the Telegram long-polling loop (`poll_updates()`) on its own background thread.
 4. The main thread then blocks on `_shutdown_event.wait()` - from this point on, the application runs entirely on background threads.
 
@@ -63,7 +63,7 @@ An unexpected error during startup is logged as critical with its traceback, the
 **Telegram long-polling loop** (`utils_telegram/gateway_inbound.py::poll_updates()`) - one iteration per `getUpdates` call:
 - Calls `getUpdates` with the current `offset` and `TELEGRAM_ALLOWED_UPDATES`, holding the connection open for up to `TELEGRAM_POLL_TIMEOUT` seconds.
 - For each update returned:
-  - A `poll_answer` update is routed straight to `handle_poll_answer()` - it carries no `chat_id`, so it's resolved via its own `poll:<poll_id>` Redis mapping instead of the usual authorisation check.
+  - A `poll_answer` update is routed straight to `handle_poll_answer()` - it carries no `chat_id`, so it's resolved via its `poll_id`, saved in PostgreSQL when the poll was sent, instead of the usual authorisation check.
   - Any other update has its `chat_id`/`user_id` extracted; a `chat_id` outside `TELEGRAM_ALLOWED_CHAT_IDS` gets tracked and, on first offence, one warning reply.
   - An authorised update is routed to `_handle_update()` - callback_query validation, media/draft staging, or a finalised task pushed to `Q_CHANNEL_OUT`.
 - `offset` only advances once an update is fully handled - a failing update is retried up to `TELEGRAM_UPDATE_MAX_ATTEMPTS` times, blocking the rest of that batch meanwhile.
@@ -74,7 +74,7 @@ Beyond these two loops, several short-lived per-task/per-chat background threads
 On the first `SIGINT`/`SIGTERM`, the signal handler raises `ShutdownRequested` on the main thread, during startup or while it is blocked. The handler takes no lock and logs nothing, so it cannot deadlock. `main()` catches the exception, ignores later signals, logs the one received, sets the shared `ShutdownSignal`, then calls `terminate_application()`:
 1. `stop_polling()` - signals the Telegram long-polling loop to exit (may take up to `TELEGRAM_POLL_TIMEOUT + TELEGRAM_CLIENT_TIMEOUT` if a request is already in flight).
 2. `stop_pending_reset_ceiling_sweep()` - signals the `PENDING_RESET_MAX_WAIT_SECONDS` backstop sweep to stop (may take up to `PENDING_RESET_SWEEP_INTERVAL_SECONDS`).
-3. `stop_task_reset()` - signals the clean-up of expired tasks to stop.
+3. `stop_task_reset()` - signals the clean-up of expired tasks, drafts and polls to stop.
 4. `stop_queue_consumer()` - signals the RabbitMQ consumer to stop, and waits up to `Q_CONSUMER_STOP_TIMEOUT` for it to finish its current message.
 5. `close_rabbitmq_connection()` - closes both RabbitMQ channels/connections.
 6. `close_redis_connection()` - closes the Redis client.
@@ -133,7 +133,7 @@ docker restart <docker-container-name>
 - **Deferred, crash-resilient `session_reset`** - a `session_reset` never forcibly interrupts an open poll/draft-bearing task; it waits for every currently open `task_id` for that chat to naturally complete (`completed`/`error`) before applying, tracked durably in PostgreSQL so a gateway restart doesn't lose track of a reset still owed - see `utils_session/session_reset_handler.py` and "`session_clear_request`"/"`session_reset`"/"`session_cleared`"/"`bot_started`" below.
 - **Captionless media staged as a draft; captioned media sent as a task immediately** - a photo/video/document with a caption is already a complete input, while one without is held server-side as a draft until a finalising instruction arrives.
 - **Two-tier delivery-failure reporting** - a rejected send is reported per-task (Tier 1, actionable by retrying differently) separately from a systemic outage (Tier 2, human intervention), so a consumer of `Q_CHANNEL_OUT` can distinguish "retry this differently" from "something is broken".
-- **In-memory timers with a stored backstop** - draft/poll keep-alive timers are deliberately in-memory rather than persisted/distributed, with an expiry on each draft (PostgreSQL) and poll (Redis) and startup sweeps (`close_orphaned_drafts()`/`close_orphaned_polls()`) as a safety net against a restart leaving state silently stuck.
+- **In-memory timers with a stored backstop** - draft/poll keep-alive timers are deliberately in-memory rather than persisted/distributed, with an expiry on each draft and poll in PostgreSQL and startup sweeps (`close_orphaned_drafts()`/`close_orphaned_polls()`) as a safety net against a restart leaving state silently stuck.
 - **One configurable timezone, one shared time source** - log timestamps and every stored/compared timestamp (e.g. a pending reset's `created_at`) are anchored to a single configurable timezone (`TZ`) via a single shared time-retrieval helper, rather than each module reading the container's own local time independently.
 - **Deterministic Markdown-to-HTML conversion, not a Telegram Markdown parse_mode** - bot_sanctuary's persona writes ordinary CommonMark-style Markdown (`**bold**`, `# headers`, `- bullets`), which matches neither of Telegram's own Markdown dialects. `utils_telegram/utilities/markdown_converter.py` converts it deterministically into Telegram's HTML parse_mode instead of depending on the persona reliably hand-writing Telegram-specific syntax turn after turn. Every substitution only ever emits a matched, balanced tag pair, so an unmatched/stray delimiter degrades to a harmless literal character rather than Telegram rejecting the whole send.
 - **Tier 2's persist-and-publish held under one lock** - `error_handling.py`'s armed/disarmed transition and its paired `gateway_alert`/`gateway_recover` publish run inside the same lock as the state mutation itself, guaranteeing the two can never be published out of order. The accepted cost is that every other concurrent send's Tier 2 bookkeeping blocks for that publish's full duration in the worst case, judged acceptable since that scenario only arises when RabbitMQ is unreachable at the same time Telegram delivery itself is failing/recovering.
@@ -145,36 +145,29 @@ docker restart <docker-container-name>
 - Requires PostgreSQL, RabbitMQ and Redis to be reachable at startup; Redis, in particular, is required before Telegram polling begins.
 - A deferred `session_reset` applies the instant its chat's open task(s) naturally clear, with no forewarning sent beforehand ("nothing is sent to the chat while a reset is only deferred/waiting" - see `session_reset` below) - in a conversation with a single message after a lull, the reset (and its notice) can land immediately behind that one reply. This is the deferred design behaving as specified, not a defect, but is worth being aware of - see `TODO.md` §8's open question on whether it needs its own mitigation.
 
-### Redis Key Hierarchy
+### Stored State
 
-Every key `utils_redis/database.py` generates is namespaced by `chat_id` - Redis itself has no native parent/child key relationship (keys are flat strings, there is no cascading delete), so the grouping below is a conceptual model enforced entirely by application logic.
+Everything that belongs to a session is linked to it in PostgreSQL, so deleting the session deletes the rest.
 
 ```text
-chat_id
+gateway_sessions            one per user in a chat
  │
- └── session_polls:<chat_id>                   -> SET of poll_id
-       Index only - created via create_poll_mapping()'s sadd().
-       │
-       └── poll:<poll_id>                      -> {"chat_id", "task_id",
-                                                    "session_id", "message_id",
-                                                    "user_id", "option_ids"} (json)
-             TTL = POLL_MAPPING_TTL_SECONDS.
-             One key per open poll. Carries task_id back to the task
-             that spawned it (a poll always has a parent task).
+ ├── gateway_tasks          0..N, expire after REDIS_TASK_MAPPING_TTL_SECONDS
+ ├── gateway_drafts         0..1, expires after DRAFT_MAPPING_TTL_SECONDS
+ └── gateway_polls          0..N, expire POLL_MAPPING_TTL_SECONDS after the latest answer
+
+gateway_persistent          a single row for the whole gateway
 ```
 
-| Key pattern | Value | TTL | Created by | Cardinality per chat |
-|---|---|---|---|---|
-| `session_polls:<chat_id>` | SET of poll_id | None | `create_poll_mapping()` | 1 (grows/shrinks) |
-| `poll:<poll_id>` | `{chat_id, task_id, session_id, message_id, user_id, option_ids}` | `POLL_MAPPING_TTL_SECONDS` | `create_poll_mapping()` | 0..N |
+Each poll carries the `task_id` it was sent for, so its answer goes back to that task. It is not linked to `gateway_tasks`, because a poll can outlive its task.
 
-Sessions, tasks and drafts are in PostgreSQL (`gateway_sessions`, `gateway_tasks` and `gateway_drafts`). `session_polls:<chat_id>` is a pure index (pointers only, no state of its own), listing a chat's open polls without a full keyspace `SCAN`. Each `poll:<poll_id>` carries its `task_id`, so a poll always traces back to the task that created it.
+Redis holds a single key, `tier2_alert_armed` (`1` or `0`, no expiry), which says whether a `gateway_alert` is outstanding.
 
 #### What a session reset deletes
 
-`_apply_session_reset()` in `utils_session/session_reset_handler.py` stops the chat's draft timer, reads the `session_id`, pushes `session_cleared`, then calls `delete_session(chat_id, user_id)` (`utils_postgres/user_session.py`). Pushing first means that a connection lost during the delete cannot lose the `session_id`. `bot_sanctuary` may receive the event twice, which is harmless. That one delete statement removes the session, its tasks, its draft and its waiting mark.
+`_apply_session_reset()` in `utils_session/session_reset_handler.py` stops the chat's draft timer, reads the `session_id`, closes the session's open polls on Telegram, pushes `session_cleared`, then calls `delete_session(chat_id, user_id)` (`utils_postgres/user_session.py`). Pushing first means that a connection lost during the delete cannot lose the `session_id`. `bot_sanctuary` may receive the event twice, which is harmless. That one delete statement removes the session, its tasks, its draft, its polls and its waiting mark.
 
-- **Polls are not cleared from Redis yet.** They are left to expire until they are in PostgreSQL (`CODE_TODO.md` step 3.1.8). A forced reset and `bot_started` still close open polls first.
+- **Polls are closed before the session is deleted.** Closing one on Telegram needs its `message_id`, which is deleted with the session. Any answer already given is discarded.
 - **A waiting reset is not stored in Redis.** PostgreSQL holds it: `gateway_sessions.pending_reset` marks each waiting session, and `gateway_persistent.session_reset_trigger` holds when the reset was triggered. The mark is deleted with the session, and `_apply_session_reset()` clears the time once no session is waiting.
 
 ### Environment Variables
@@ -212,7 +205,7 @@ Sessions, tasks and drafts are in PostgreSQL (`gateway_sessions`, `gateway_tasks
 | SESSION_RESET_ALLOWED_CHAT_IDS | Whitelist of chat IDs permitted to trigger the admin global-reset command. A `chat_id` outside this list, or text that doesn't match the command phrase, is treated as an ordinary message instead. |
 | PENDING_RESET_MAX_WAIT_SECONDS | Ceiling on how long a deferred `session_reset` may wait for its chat's open task_id(s) to naturally complete, before being force-applied regardless. |
 | PENDING_RESET_SWEEP_INTERVAL_SECONDS | How often the ceiling above is checked by the background sweep. |
-| TASK_RESET_INTERVAL_SECONDS | How often expired tasks and drafts are cleared from PostgreSQL (default 3600). |
+| TASK_RESET_INTERVAL_SECONDS | How often expired tasks, drafts and polls are cleared from PostgreSQL (default 3600). |
 
 #### Telegram Delivery Behaviour
 | Variable | Purpose |
@@ -246,7 +239,7 @@ Sessions, tasks and drafts are in PostgreSQL (`gateway_sessions`, `gateway_tasks
 | POLL_DEBOUNCE_INITIAL_SECONDS | Debounce window after a poll's first answer. |
 | POLL_DEBOUNCE_SUBSEQUENT_SECONDS | Shortened debounce window after every further answer. |
 | POLL_GLOBAL_CAP_SECONDS | Hard ceiling on a poll's total open time from creation, regardless of debounce resets. |
-| POLL_MAPPING_TTL_SECONDS | Redis-side backstop TTL for a poll record, beyond the global cap. |
+| POLL_MAPPING_TTL_SECONDS | How long a poll is kept in PostgreSQL after it was sent or last answered, beyond the global cap. |
 
 #### Error Handling
 | Variable | Purpose |
@@ -363,7 +356,9 @@ Pushed instead of an answer when a poll's "awaiting first answer" phase elapses 
 - The decision belongs to that agent (re-ask, treat as declined, escalate, or simply send back `completed`/`error`) - not to the orchestrator, and not to this gateway.
 - If nothing ever acts on it (agent bug, crash, dropped message), a `session_reset` deferred behind that `task_id` doesn't wait forever either - see `PENDING_RESET_MAX_WAIT_SECONDS` under `session_reset` below.
 
-The timer above is **in-memory only** - it does not survive an application restart, though the Redis-backed poll record does (its own TTL, `POLL_MAPPING_TTL_SECONDS`, slightly beyond `POLL_GLOBAL_CAP_SECONDS`, refreshed on every answer so it always reflects the latest one). To avoid a poll sitting open indefinitely with an uncollected answer, `close_orphaned_polls()` sweeps Redis for any leftover poll on startup, before polling resumes, and closes each one out immediately - pushing whatever answer it already has, same as any other closure path.
+The timer above is **in-memory only** - it does not survive an application restart, though the poll itself does, in PostgreSQL (it has its own expiry, `POLL_MAPPING_TTL_SECONDS`, slightly beyond `POLL_GLOBAL_CAP_SECONDS`, renewed on every answer). To avoid a poll sitting open indefinitely with an uncollected answer, `close_orphaned_polls()` sweeps PostgreSQL for any leftover poll on startup, before polling resumes, and closes each one out immediately - pushing whatever answer it already has, same as any other closure path.
+
+If PostgreSQL cannot be reached, a poll that cannot be saved is closed on Telegram straight away, and an answer that cannot be saved is logged and ignored. A poll that cannot be closed when its timer ends is kept, and the next startup closes it unless it has expired by then.
 
 ### Delivery Failure Events (gateway -> backend)
 
@@ -585,7 +580,7 @@ Requests that every chat's permanent `session_id`, and every `task_id` still ope
 - **Deferred, not forced**: a user with any open `task_id` in the chat (`has_open_tasks()`, `utils_postgres/user_task.py`) does not have their reset applied yet - it stays marked in PostgreSQL (`gateway_sessions.pending_reset`) and is applied automatically the moment that user's last open task naturally completes (`completed`/`error`) - no poll/draft is ever forcibly interrupted. A user with no open task_id has their reset applied immediately. If the check itself fails, nothing is reset: a `session_reset` message is processed again, startup repeats the step, and after a finished task the session stays marked.
 - A gateway restart does not lose track of a reset that's still owed - `resync_pending_resets()` re-checks every deferred reset on startup and applies any that already became resolvable while the gateway was down (see Startup above).
 - **Bounded wait, not indefinite**: a deferred reset isn't left waiting forever on a `task_id` that's never going to send `completed`/`error` (e.g. a bug, a crash, a dropped message, or - for a poll specifically - see `poll_timed_out` above). Once `session_reset_trigger` in `gateway_persistent` is at least `PENDING_RESET_MAX_WAIT_SECONDS` old (1h by default), or is null or ahead of the current time, every waiting reset is force-applied regardless of whether its task_id(s) are still technically open. One time applies to every session, so a new `session_reset` restarts the wait for those already waiting. This is checked every `PENDING_RESET_SWEEP_INTERVAL_SECONDS` by a background sweep, and also on startup as part of `resync_pending_resets()`. `delete_session()` deletes every task of the session either way, so nothing needs special "abandoned" handling beyond the normal reset.
-- Once applied, the session, its tasks and its draft are deleted from PostgreSQL (`delete_session()`), and the chat's in-memory draft timer is stopped - see "What a session reset deletes" above. A forced reset also silently closes any poll still open for the chat, which only matters if `PENDING_RESET_MAX_WAIT_SECONDS` is set shorter than a poll's own maximum lifetime.
+- Once applied, any poll still open for the session is silently closed, the session, its tasks, its draft and its polls are deleted from PostgreSQL (`delete_session()`), and the chat's in-memory draft timer is stopped - see "What a session reset deletes" above.
 - Applying a reset always does two more things, for **every** chat whose session actually gets cleared - not just the chat that triggered it: pushes a `session_cleared` event (see above) and sends a fixed, configurable chat notice (`RESET_NOTICE_MESSAGE` in `session_reset_handler.py`; no-op while unset). Nothing is sent to a chat while its reset is only deferred/waiting.
 
 #### `bot_started`
@@ -594,7 +589,7 @@ Fired unconditionally by the orchestrator on every startup - a crash-recovery re
 {"type": "bot_started"}
 ```
 - Carries no `task_id`/`session_id`/`chat_id` at all - it is never scoped to a single chat or task, so it is dispatched ahead of every other payload's shared `task_id` requirement.
-- Resolves every currently deferred `session_reset` immediately and unconditionally, regardless of whether the gateway itself still considers any of that chat's tasks open, and also closes out any lingering open poll for each resolved chat the same way a forced reset does.
+- Resolves every currently deferred `session_reset` immediately and unconditionally, regardless of whether the gateway itself still considers any of that chat's tasks open.
 - Expected to rarely resolve an actual pending reset once this event is reliably sent - `resync_pending_resets()`/the periodic ceiling sweep remain the fallback for whatever a lost `bot_started` message doesn't cover.
 
 ## Project Architecture
@@ -638,7 +633,7 @@ flowchart TD
 
     subgraph TLoop["Telegram long-poll loop (per getUpdates call)"]
         T1["getUpdates(offset, timeout=TELEGRAM_POLL_TIMEOUT)"] --> T2{"poll_answer update?"}
-        T2 -- yes --> T3["resolve via poll:&lt;poll_id&gt; mapping"]
+        T2 -- yes --> T3["resolve via poll_id in PostgreSQL"]
         T2 -- no --> T4{"chat_id authorised?"}
         T4 -- no --> T5["track/deny + one warning reply"]
         T4 -- yes --> T6["_handle_update(): text/media/draft/callback_query"]

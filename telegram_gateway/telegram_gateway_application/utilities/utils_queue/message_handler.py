@@ -22,15 +22,16 @@
 import html
 import json
 import logging
-from psycopg2 import OperationalError
+from psycopg2 import Error, OperationalError
 
 from ...config import settings
+from ..utils_postgres.user_poll import insert_poll
 from ..utils_postgres.user_session import get_chat_by_session
 from ..utils_postgres.user_task import delete_task
-from ..utils_redis.database import create_poll_mapping
 from ..utils_telegram.gateway_outbound import (
     send_message,
     send_poll,
+    stop_poll,
     send_photo,
     send_video,
     send_media_group,
@@ -89,7 +90,8 @@ def _handle_poll(task_id: str, session_id: str, chat_id: int, question: str, opt
         - is_anonymous is not caller-configurable - see send_poll().
         - A rejected send (see send_poll()) is reported as a Tier 1 delivery_failed event - see error_handling.py.
           A connection failure or unauthorized token (Tier 2) is already recorded internally by send_poll() - nothing further to do here.
-        - On a successful send, registers a poll:<poll_id> Redis mapping and starts its AWAITING FIRST ANSWER / DEBOUNCING timer (see utils_telegram/utilities/poll_response_handler.py) - without this, an incoming poll_answer update has nothing to correlate back to.
+        - On a successful send, saves the poll in PostgreSQL and starts its AWAITING FIRST ANSWER / DEBOUNCING timer (see utils_telegram/utilities/poll_response_handler.py) - without this, an incoming poll_answer update has nothing to correlate back to.
+        - A poll that cannot be saved is closed on Telegram. The error is not raised, since handling the message again would send the poll twice.
     """
     if not question:
         logger.error(f"Poll payload for chat_id={chat_id} is missing a question. Message dropped.")
@@ -105,10 +107,13 @@ def _handle_poll(task_id: str, session_id: str, chat_id: int, question: str, opt
                 return
             else:
                 poll_id = result["poll_id"]
-                if create_poll_mapping(poll_id, chat_id, task_id, session_id, result["message_id"]):
-                    start_poll_timer(poll_id, chat_id)
+                try:
+                    insert_poll(poll_id, session_id, task_id, result["message_id"])
+                except Error as e:
+                    logger.error(f"Failed to save poll_id={poll_id} (task_id={task_id}): {str(e).strip()}. Closing the poll, since its answers cannot be collected.")
+                    stop_poll(chat_id, result["message_id"])
                 else:
-                    logger.error(f"Failed to create poll mapping for poll_id={poll_id} (task_id={task_id}). Answers to this poll will not be collected.")
+                    start_poll_timer(poll_id, chat_id)
 
 def _send_media_with_caption(send_func, attempted_type: str, task_id: str, session_id: str, chat_id: int, url: str, message: str) -> None:
     """

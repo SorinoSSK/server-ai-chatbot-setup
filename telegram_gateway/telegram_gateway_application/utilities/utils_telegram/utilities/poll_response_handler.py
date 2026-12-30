@@ -7,11 +7,11 @@
 # Features    :
 #   - Runs a per-poll_id background loop through two phases - AWAITING FIRST ANSWER (POLL_TIMEOUT_SECONDS), which pushes a poll_timed_out event if nobody answers in time, then DEBOUNCING, which waits for things to go quiet before pushing the latest answer, capped by POLL_GLOBAL_CAP_SECONDS.
 #   - Unrelated chat messages do not interact with an open poll at all - the bot is expected to answer them independently while the poll keeps running.
-#   - close_orphaned_polls() sweeps Redis on startup for polls left behind by a timer that did not survive the previous run, closing each one out immediately.
+#   - close_orphaned_polls() sweeps PostgreSQL on startup for polls left behind by a timer that did not survive the previous run, closing each one out immediately.
 #
 # Notes       :
-#   - In-memory only - not persisted.
-#     Redis-side poll mapping has its own TTL as backstop, refreshed on every answer (see utils_redis/database.py::update_poll_answer()).
+#   - The timer is in-memory only - not persisted.
+#     The poll itself is in PostgreSQL, with its own expiry as backstop, renewed on every answer (see utils_postgres/user_poll.py::update_poll_answer()).
 #   - Whether a closure pushes a poll_answer or a poll_timed_out event depends solely on whether the poll was ever answered, not on why it's closing - the same _finalise_poll() path handles a natural debounce expiry, the global cap being reached, and an orphan-sweep closure identically.
 #   - poll_timed_out (§8, TODO.md) closes the gap where an unanswered poll left the backend with nothing to act on - the task_id could stay open in session_tasks:<chat_id> indefinitely, which in turn could leave a deferred session_reset (see utils_session/session_reset_handler.py) waiting forever. Routed to whichever agent currently owns task_id, the same way a real poll_answer already is - no new logic is asked of the orchestrator itself.
 #
@@ -23,15 +23,10 @@ import logging
 import threading
 from psycopg2 import OperationalError
 
-from ....config import settings
+from ....config import Poll, settings
 from ..gateway_outbound import send_message, stop_poll
+from ...utils_postgres.user_poll import get_poll, get_all_polls, update_poll_answer, delete_poll
 from ...utils_postgres.user_session import get_chat_by_session
-from ...utils_redis.database import (
-    get_poll_mapping,
-    update_poll_answer,
-    delete_poll_mapping,
-    get_all_poll_ids
-)
 
 # =============================================================================
 # G L O B A L   V A R I A B L E
@@ -126,42 +121,37 @@ def _push_poll_timed_out(task_id: str, session_id: str | None) -> None:
     else:
         logger.info(f"Pushed poll_timed_out event for task_id={task_id} to RabbitMQ.")
 
-def _finalise_poll(poll_id: str, mapping: dict) -> None:
+def _finalise_poll(poll: Poll) -> None:
     """
-    Closes a poll on Telegram, clears its Redis mapping, and either pushes its answer or a poll_timed_out event (plus a chat notice), based on whether it was ever answered.
+    Closes a poll on Telegram, deletes it from PostgreSQL, and either pushes its answer or a poll_timed_out event (plus a chat notice), based on whether it was ever answered.
 
     Args:
-        poll_id (str)
-
-        mapping (dict):
-            {"chat_id", "task_id", "session_id", "message_id", "user_id", "option_ids"} - see get_poll_mapping().
+        poll (Poll)
 
     Returns:
         None
+
+    Raises:
+        OperationalError:
+            If PostgreSQL cannot be reached. Nothing has been pushed, so it is safe to repeat.
 
     Notes:
         - stop_poll() is best-effort - a poll already closed (e.g. a previous run's orphan sweep raced with this one) is not treated as a hard failure.
         - Shared by the normal in-memory closure path and close_orphaned_polls(), so both close a poll out identically.
     """
-    chat_id = mapping.get("chat_id")
-    task_id = mapping.get("task_id")
-    session_id = mapping.get("session_id")
-    message_id = mapping.get("message_id")
-    option_ids = mapping.get("option_ids") or []
+    stop_poll(poll.chat_id, poll.message_id)
+    delete_poll(poll.poll_id)
 
-    stop_poll(chat_id, message_id)
-    delete_poll_mapping(poll_id, chat_id)
-
-    if option_ids:
-        _push_poll_answer(task_id, session_id, option_ids)
+    if poll.option_ids:
+        _push_poll_answer(poll.task_id, poll.session_id, poll.option_ids)
     else:
         send_message(
-            chat_id,
+            poll.chat_id,
             f"{settings.TELEGRAM_BOT_NAME} didn't hear back in time, so the poll's been closed for now."
         )
-        _push_poll_timed_out(task_id, session_id)
+        _push_poll_timed_out(poll.task_id, poll.session_id)
 
-    logger.info(f"Closed poll_id={poll_id} for chat_id={chat_id} (answered={bool(option_ids)}).")
+    logger.info(f"Closed poll_id={poll.poll_id} for chat_id={poll.chat_id} (answered={bool(poll.option_ids)}).")
 
 def handle_poll_answer(poll_id: str, user_id: int, option_ids: list) -> bool:
     """
@@ -178,20 +168,26 @@ def handle_poll_answer(poll_id: str, user_id: int, option_ids: list) -> bool:
 
     Returns:
         bool:
-            True if poll_id was an active, tracked poll and the answer was recorded; otherwise False (unknown/already-closed poll_id, or a Redis write failure).
+            True if poll_id was an active, tracked poll and the answer was recorded; otherwise False (unknown/already-closed poll_id, or PostgreSQL cannot be reached).
     """
     with _lock:
         control = _active_polls.get(poll_id)
 
         if control is None:
             return False
-        elif not update_poll_answer(poll_id, user_id, option_ids):
-            logger.error(f"Failed to persist poll answer for poll_id={poll_id}. Answer not recorded.")
-            return False
         else:
-            control["event"].set()
-            logger.info(f"Recorded poll answer for poll_id={poll_id} (user_id={user_id}).")
-            return True
+            try:
+                recorded = update_poll_answer(poll_id, option_ids)
+            except OperationalError:
+                recorded = None
+
+            if recorded is None:
+                logger.error(f"Failed to persist poll answer for poll_id={poll_id}. Answer not recorded.")
+                return False
+            else:
+                control["event"].set()
+                logger.info(f"Recorded poll answer for poll_id={poll_id} (user_id={user_id}).")
+                return True
 
 def _poll_loop(poll_id: str, control: dict) -> None:
     """
@@ -222,9 +218,12 @@ def _poll_loop(poll_id: str, control: dict) -> None:
     elif not answered:
         with _lock:
             _active_polls.pop(poll_id, None)
-        mapping = get_poll_mapping(poll_id)
-        if mapping is not None:
-            _finalise_poll(poll_id, mapping)
+        try:
+            poll = get_poll(poll_id)
+            if poll is not None:
+                _finalise_poll(poll)
+        except OperationalError as e:
+            logger.error(f"Failed to close poll_id={poll_id}: {e}. It is closed at the next startup, unless it has expired by then.")
         return
     else:
         event.clear()
@@ -246,9 +245,12 @@ def _poll_loop(poll_id: str, control: dict) -> None:
 
         with _lock:
             _active_polls.pop(poll_id, None)
-        mapping = get_poll_mapping(poll_id)
-        if mapping is not None:
-            _finalise_poll(poll_id, mapping)
+        try:
+            poll = get_poll(poll_id)
+            if poll is not None:
+                _finalise_poll(poll)
+        except OperationalError as e:
+            logger.error(f"Failed to close poll_id={poll_id}: {e}. It is closed at the next startup, unless it has expired by then.")
 
 def start_poll_timer(poll_id: str, chat_id: int) -> None:
     """
@@ -258,7 +260,7 @@ def start_poll_timer(poll_id: str, chat_id: int) -> None:
         poll_id (str)
 
         chat_id (int):
-            Unused directly - kept for logging context only; all state is read from the poll's Redis mapping (see create_poll_mapping()).
+            Unused directly - kept for logging context only; all state is read from the poll in PostgreSQL (see get_poll()).
 
     Returns:
         None
@@ -290,10 +292,14 @@ def stop_poll_for_reset(poll_id: str) -> None:
     Returns:
         None
 
+    Raises:
+        OperationalError:
+            If PostgreSQL cannot be reached.
+
     Notes:
-        - Signals _poll_loop() (if its timer is still active) to return without finalising, then closes the poll out on Telegram and clears its Redis mapping itself - distinct from every other closure path (_finalise_poll()), which always pushes whatever answer was recorded, or sends a "didn't hear back" message.
+        - Signals _poll_loop() (if its timer is still active) to return without finalising, then closes the poll out on Telegram and deletes it from PostgreSQL itself - distinct from every other closure path (_finalise_poll()), which always pushes whatever answer was recorded, or sends a "didn't hear back" message.
           A reset is treated as a deliberate clean slate, so any partial answer is discarded silently instead - see CCR-012 (NON_COMPLIANCE_REPORT.md).
-        - No-op if poll_id is already unknown (e.g. a race with a natural closure) - get_poll_mapping() returns None and this exits quietly.
+        - No-op if poll_id is already unknown (e.g. a race with a natural closure) - get_poll() returns None and this exits quietly.
     """
     with _lock:
         control = _active_polls.get(poll_id)
@@ -301,20 +307,17 @@ def stop_poll_for_reset(poll_id: str) -> None:
             control["stop"] = True
             control["event"].set()
 
-    mapping = get_poll_mapping(poll_id)
-    if mapping is None:
+    poll = get_poll(poll_id)
+    if poll is None:
         return
     else:
-        chat_id = mapping.get("chat_id")
-        message_id = mapping.get("message_id")
-
-        stop_poll(chat_id, message_id)
-        delete_poll_mapping(poll_id, chat_id)
-        logger.info(f"Closed poll_id={poll_id} for chat_id={chat_id} as part of a session reset (no answer pushed).")
+        stop_poll(poll.chat_id, poll.message_id)
+        delete_poll(poll_id)
+        logger.info(f"Closed poll_id={poll_id} for chat_id={poll.chat_id} as part of a session reset (no answer pushed).")
 
 def close_orphaned_polls() -> None:
     """
-    Closes out any poll left in Redis with no matching in-memory timer.
+    Closes out any poll left in PostgreSQL with no matching in-memory timer.
 
     Args:
         None
@@ -322,21 +325,19 @@ def close_orphaned_polls() -> None:
     Returns:
         None
 
+    Raises:
+        OperationalError:
+            If PostgreSQL cannot be reached.
+
     Notes:
         - Intended to be called once on startup, before polling resumes.
-          A poll's timer is in-memory only (see module Notes above), so it does not survive an application restart - without this sweep, such a poll would sit silently until its Redis TTL lapses, with no notice, no closure, and no answer ever pushed, even if one had already been recorded.
+          A poll's timer is in-memory only (see module Notes above), so it does not survive an application restart - without this sweep, such a poll would sit silently until it expires, with no notice, no closure, and no answer ever pushed, even if one had already been recorded.
         - Since the timer's progress (which phase, how much time remains) isn't persisted, an orphaned poll is closed out immediately rather than resumed part-way through a phase.
     """
-    poll_ids = get_all_poll_ids()
-    if not poll_ids:
-        return
-    else:
-        for poll_id in poll_ids:
-            mapping = get_poll_mapping(poll_id)
-            if mapping is None:
-                continue
-            else:
-                _finalise_poll(poll_id, mapping)
-                logger.info(f"Closed orphaned poll_id={poll_id} left behind by a previous run.")
+    for poll in get_all_polls():
+        # The queue consumer is already running, so a poll with a timer was sent by this run.
+        if poll.poll_id not in _active_polls:
+            _finalise_poll(poll)
+            logger.info(f"Closed orphaned poll_id={poll.poll_id} left behind by a previous run.")
 
 # =============================================================================

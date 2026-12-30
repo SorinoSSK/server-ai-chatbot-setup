@@ -11,7 +11,7 @@
 #   - Loads Tier 2's armed/disarmed alert state from Redis, so a gateway_alert left outstanding by a prior run still receives its paired gateway_recover (see CCR-019, CODE_NON_COMPLIANCE.md).
 #   - Closes out drafts and polls orphaned by a previous run before polling resumes.
 #   - Resyncs any deferred session_reset that became resolvable while the gateway was down, and starts the periodic backstop that force-applies one that's been pending too long regardless.
-#   - Starts the periodic clean-up of expired tasks and drafts.
+#   - Starts the periodic clean-up of expired tasks, drafts and polls.
 #
 # Notes       :
 #   - Intended to be executed once during application startup.
@@ -141,7 +141,7 @@ def initialise_application(shutdown_event: ShutdownSignal) -> bool:
 
 def terminate_application() -> None:
     """
-    Stops Telegram polling, the pending-reset ceiling sweep, the expired task and draft clean-up, and the RabbitMQ consumer, then closes the RabbitMQ/Redis/PostgreSQL connections.
+    Stops Telegram polling, the pending-reset ceiling sweep, the expired task, draft and poll clean-up, and the RabbitMQ consumer, then closes the RabbitMQ/Redis/PostgreSQL connections.
 
     Args:
         None

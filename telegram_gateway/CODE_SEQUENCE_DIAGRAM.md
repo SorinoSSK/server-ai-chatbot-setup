@@ -49,11 +49,11 @@ sequenceDiagram
     Init->>Draft: close_orphaned_drafts()
     Note over Draft,Postgres: see §4.9 for detail
     Init->>Poll: close_orphaned_polls()
-    Note over Poll,Redis: see §7.6 for detail
+    Note over Poll,Postgres: see §7.6 for detail
     Init->>Session: resync_pending_resets()
-    Note over Session,Redis: see §8.6 for detail
+    Note over Session,Postgres: see §8.6 for detail
     Init->>Session: start_pending_reset_ceiling_sweep() (background thread)
-    Init->>Session: start_task_reset() (background thread, clears expired tasks and drafts hourly)
+    Init->>Session: start_task_reset() (background thread, clears expired tasks, drafts and polls hourly)
     Init->>Gateway: start poll_updates() (background thread)
     Main->>Main: shutdown_event.wait() (blocks main thread)
 ```
@@ -470,7 +470,7 @@ sequenceDiagram
 sequenceDiagram
     participant Handler as message_handler (_handle_poll)
     participant TG as Telegram Bot API
-    participant Redis
+    participant Postgres
     participant PollTimer as poll_response_handler
 
     alt question missing
@@ -482,11 +482,12 @@ sequenceDiagram
             Handler->>Handler: push_tier1_delivery_failed(attempted_type="poll")
         else sent successfully
             TG-->>Handler: {poll_id, message_id}
-            Handler->>Redis: create_poll_mapping(poll_id, chat_id, task_id, message_id)
-            alt mapping created
+            Handler->>Postgres: insert_poll(poll_id, session_id, task_id, message_id)
+            alt poll saved
                 Handler->>PollTimer: start_poll_timer(poll_id, chat_id)
-            else mapping failed
-                Handler->>Handler: log error (answers won't be collected)
+            else poll not saved
+                Handler->>Handler: log error (not raised, so the poll is not sent twice)
+                Handler->>TG: stopPoll(chat_id, message_id)
             end
         end
     end
@@ -581,33 +582,36 @@ sequenceDiagram
     participant PollLoop as _poll_loop()
     participant User
     participant TG as Telegram Bot API
-    participant Redis
+    participant Postgres
     participant MQ as RabbitMQ (Q_CHANNEL_OUT)
 
     PollLoop->>PollLoop: wait up to POLL_TIMEOUT_SECONDS (AWAITING FIRST ANSWER)
     alt no answer received in time
+        PollLoop->>Postgres: get_poll(poll_id)
         PollLoop->>TG: stopPoll(chat_id, message_id)
-        PollLoop->>Redis: delete_poll_mapping(poll_id)
+        PollLoop->>Postgres: delete_poll(poll_id)
         PollLoop->>TG: sendMessage ("didn't hear back in time")
-        PollLoop->>MQ: push {type: poll_timed_out, task_id}
+        PollLoop->>MQ: push {type: poll_timed_out, task_id, session_id}
     else user answers before timeout
         User->>TG: selects a poll option
         TG-->>PollLoop: poll_answer update (via handle_poll_answer)
-        PollLoop->>Redis: update_poll_answer(poll_id, user_id, option_ids)
+        PollLoop->>Postgres: update_poll_answer(poll_id, option_ids) (renews the expiry)
         PollLoop->>PollLoop: event.set() -> enters DEBOUNCING
         loop debounce window (initial, then subsequent, capped at POLL_GLOBAL_CAP_SECONDS)
             alt answer changes again before deadline
                 User->>TG: changes selection
                 TG-->>PollLoop: poll_answer update
-                PollLoop->>Redis: update_poll_answer(poll_id, user_id, option_ids)
+                PollLoop->>Postgres: update_poll_answer(poll_id, option_ids)
                 PollLoop->>PollLoop: reset debounce deadline (shorter subsequent window)
             else debounce settles / global cap reached
+                PollLoop->>Postgres: get_poll(poll_id)
                 PollLoop->>TG: stopPoll(chat_id, message_id)
-                PollLoop->>Redis: delete_poll_mapping(poll_id)
+                PollLoop->>Postgres: delete_poll(poll_id)
                 PollLoop->>MQ: push {task_id, session_id, poll_answer: option_ids}
             end
         end
     end
+    Note over PollLoop,Postgres: if Postgres cannot be reached on closing, nothing is pushed and §7.6 closes the poll at the next startup
 ```
 
 ### 7.5 poll_answer for unknown/closed poll
@@ -630,19 +634,22 @@ sequenceDiagram
 sequenceDiagram
     participant Init as initialise_application()
     participant PollMod as poll_response_handler
-    participant Redis
+    participant Postgres
     participant TG as Telegram Bot API
     participant MQ as RabbitMQ
 
     Init->>PollMod: close_orphaned_polls()
-    PollMod->>Redis: get_all_poll_ids()
-    Redis-->>PollMod: [poll_id, ...]
-    loop each poll_id
-        PollMod->>Redis: get_poll_mapping(poll_id)
-        Redis-->>PollMod: mapping
-        PollMod->>PollMod: _finalise_poll(poll_id, mapping)
-        Note over PollMod,MQ: pushes poll_answer or poll_timed_out, per §7.1-7.4
+    PollMod->>Postgres: get_all_polls()
+    Postgres-->>PollMod: [Poll, ...]
+    loop each poll
+        alt poll already has a timer (sent by this run)
+            PollMod->>PollMod: leave open
+        else left behind by a previous run
+            PollMod->>PollMod: _finalise_poll(poll)
+            Note over PollMod,MQ: pushes poll_answer or poll_timed_out, per §7.1-7.4
+        end
     end
+    Note over Init,PollMod: repeated if Postgres is lost during it
 ```
 
 ### 7.7 Poll force-closed by a session reset
@@ -652,19 +659,23 @@ sequenceDiagram
     participant Session as session_reset_handler
     participant PollMod as poll_response_handler
     participant TG as Telegram Bot API
-    participant Redis
+    participant Postgres
 
-    Session->>PollMod: stop_poll_for_reset(poll_id)
-    PollMod->>PollMod: control["stop"] = True; event.set()
-    PollMod->>Redis: get_poll_mapping(poll_id)
-    alt poll_id already unknown (race with natural closure)
-        Redis-->>PollMod: None
-        PollMod->>PollMod: no-op, return quietly
-    else mapping found
-        Redis-->>PollMod: mapping
-        PollMod->>TG: stopPoll(chat_id, message_id)
-        PollMod->>Redis: delete_poll_mapping(poll_id, chat_id)
-        Note over PollMod: no answer pushed, no chat message - deliberate clean slate
+    Session->>Postgres: get_session_polls(session_id)
+    Postgres-->>Session: [Poll, ...]
+    loop each open poll, before the session is deleted
+        Session->>PollMod: stop_poll_for_reset(poll_id)
+        PollMod->>PollMod: control["stop"] = True; event.set()
+        PollMod->>Postgres: get_poll(poll_id)
+        alt poll_id already unknown (race with natural closure)
+            Postgres-->>PollMod: None
+            PollMod->>PollMod: no-op, return quietly
+        else poll found
+            Postgres-->>PollMod: Poll
+            PollMod->>TG: stopPoll(chat_id, message_id)
+            PollMod->>Postgres: delete_poll(poll_id)
+            Note over PollMod: no answer pushed, no chat message - deliberate clean slate
+        end
     end
 ```
 
@@ -722,7 +733,6 @@ sequenceDiagram
     participant Handler as message_handler
     participant Session as session_reset_handler
     participant Postgres
-    participant Redis
     participant TG as Telegram Bot API
 
     Orchestrator->>MQ: {type: session_reset, task_id?}
@@ -756,8 +766,9 @@ sequenceDiagram
             Session->>Postgres: get_session(chat_id, user_id)
             Postgres-->>Session: session_id
             alt session_id existed
+                Session->>TG: stopPoll for each open poll of the session (§7.7)
                 Session->>MQ: push {type: session_cleared, session_id}
-                Session->>Postgres: delete_session(chat_id, user_id) (with its tasks, draft and waiting mark)
+                Session->>Postgres: delete_session(chat_id, user_id) (with its tasks, draft, polls and waiting mark)
                 Session->>TG: sendMessage (reset notice)
             else no session existed (§8.7)
                 Session->>Session: no-op (nothing to clear/ack/notify)
@@ -773,7 +784,6 @@ sequenceDiagram
 sequenceDiagram
     participant Handler as message_handler (_handle_completed / _handle_error)
     participant Postgres
-    participant Redis
     participant Session as session_reset_handler
     participant TG as Telegram Bot API
     participant MQ as RabbitMQ
@@ -804,8 +814,6 @@ sequenceDiagram
     participant Sweep as _pending_reset_ceiling_loop()
     participant Session as session_reset_handler
     participant Postgres
-    participant Redis
-    participant PollMod as poll_response_handler
     participant TG as Telegram Bot API
     participant MQ as RabbitMQ
 
@@ -818,11 +826,7 @@ sequenceDiagram
             Session->>Session: skip (still within grace period)
         else trigger null, ahead of the current time, or too old
             loop each waiting session
-                Session->>Redis: get_session_poll_ids(chat_id)
-                loop each still-open poll_id (defensive)
-                    Session->>PollMod: stop_poll_for_reset(poll_id)
-                end
-                Session->>Session: _apply_session_reset(chat_id, user_id)
+                Session->>Session: _apply_session_reset(chat_id, user_id) (closes open polls, §7.7)
                 Session->>MQ: push {type: session_cleared}
                 Session->>TG: sendMessage (reset notice)
                 Session->>Session: log warning (force-applied)
@@ -838,7 +842,6 @@ sequenceDiagram
     participant Init as initialise_application()
     participant Session as session_reset_handler
     participant Postgres
-    participant Redis
     participant TG as Telegram Bot API
     participant MQ as RabbitMQ
 
@@ -875,6 +878,7 @@ sequenceDiagram
         Session->>Session: no-op (no ack, no notice)
     else session existed
         Postgres-->>Session: session_id
+        Session->>TG: stopPoll for each open poll of the session (§7.7)
         Session->>MQ: push {type: session_cleared, session_id}
         Session->>Postgres: delete_session(chat_id, user_id)
         Session->>TG: sendMessage (reset notice)
@@ -890,8 +894,6 @@ sequenceDiagram
     participant Handler as message_handler
     participant Session as session_reset_handler
     participant Postgres
-    participant Redis
-    participant PollMod as poll_response_handler
     participant TG as Telegram Bot API
 
     Orchestrator->>MQ: {type: bot_started} (fired unconditionally on every startup)
@@ -900,11 +902,7 @@ sequenceDiagram
     Session->>Postgres: get_all_pending_reset_sessions()
     Postgres-->>Session: [(chat_id, user_id), ...]
     loop each pending reset, unconditionally (no has_open_tasks()/expiry check)
-        Session->>Redis: get_session_poll_ids(chat_id)
-        loop each still-open poll_id (defensive)
-            Session->>PollMod: stop_poll_for_reset(poll_id)
-        end
-        Session->>Session: _apply_session_reset(chat_id, user_id)
+        Session->>Session: _apply_session_reset(chat_id, user_id) (closes open polls, §7.7)
         Session->>MQ: push {type: session_cleared}
         Session->>TG: sendMessage (reset notice)
         Session->>Session: log info (resolved via bot_started)
@@ -1077,52 +1075,27 @@ sequenceDiagram
     end
 ```
 
-### 11.3 – 11.4 Redis read/write retry and open-task fail-safe
+### 11.3 Redis read/write retry (alert state only)
 
 ```mermaid
 sequenceDiagram
-    participant Caller as database.py (get/create/delete)
+    participant Caller as utils_redis/database.py (_redis_read / _redis_write)
     participant Redis
 
     loop attempt 1..REDIS_TASK_MAX_ATTEMPTS
-        Caller->>Redis: GET / SET / DEL key
+        Caller->>Redis: GET / SET key
         alt transient exception raised
             Redis-->>Caller: Exception
             Caller->>Caller: log warning, sleep(REDIS_TASK_RETRY_DELAY), retry
-        else key missing (no exception, e.g. expired/unknown)
+        else key missing (no exception)
             Redis-->>Caller: nil
-            Caller->>Caller: log warning "not found" (NOT retried), return None
-        else stored value is corrupt JSON
-            Redis-->>Caller: malformed value
-            Caller->>Caller: log error (NOT retried), return None
+            Caller->>Caller: return None (NOT retried)
         else success
             Redis-->>Caller: value
-            Caller->>Caller: return parsed value
+            Caller->>Caller: return value
         end
     end
     Caller->>Caller: attempts exhausted -> log exception, return None/False
-
-```
-
-### 11.5 Per-chat lock serialising poll creation against session reset
-
-```mermaid
-sequenceDiagram
-    participant PollCreate as create_poll_mapping()
-    participant ResetFn as reset_session()
-    participant Lock as per-chat_id Lock
-    participant Redis
-
-    par concurrent operations for the same chat_id
-        PollCreate->>Lock: acquire(chat_id)
-        PollCreate->>Redis: write poll + sadd into session_polls
-        PollCreate->>Lock: release
-    and
-        ResetFn->>Lock: acquire(chat_id)
-        ResetFn->>Redis: read session_tasks, delete each task, delete session
-        ResetFn->>Lock: release
-    end
-    Note over Lock: serialised - prevents a poll being written+indexed after reset_session() already read the index, escaping deletion while its index entry is destroyed regardless
 ```
 
 ---

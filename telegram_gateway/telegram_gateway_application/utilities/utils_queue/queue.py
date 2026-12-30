@@ -18,6 +18,7 @@ import json
 import time
 import logging
 import threading
+from psycopg2 import OperationalError
 
 from ...config import settings
 from ..utilities import ShutdownSignal
@@ -241,6 +242,9 @@ def _get_rabbitmq_consume_channel() -> pika.adapters.blocking_connection.Blockin
     with _lock_consume:
         if _connection_consume is None or _connection_consume.is_closed:
             _initialise_rabbitmq_consume_connection()
+        elif _channel_consume.is_closed:
+            _channel_consume = _connection_consume.channel()
+            logger.info("RabbitMQ consume channel reopened")
 
         return _channel_consume
 
@@ -291,6 +295,36 @@ def queue_push_task(payload: dict) -> bool:
         logger.error(f"Failed to push task to RabbitMQ after {settings.Q_PUSH_MAX_ATTEMPTS} attempts.")
         return False
 
+def _process_when_connected(ch: pika.adapters.blocking_connection.BlockingChannel, payload: str) -> bool:
+    """
+    Processes a message, waiting for as long as PostgreSQL cannot be reached.
+
+    Args:
+        ch (pika.adapters.blocking_connection.BlockingChannel):
+            Channel the message was delivered on.
+
+        payload (str):
+            Raw JSON-encoded message body.
+
+    Returns:
+        bool:
+            True once processed; False if the consumer is stopping or the channel has closed first.
+
+    Notes:
+        - Later messages wait behind this one, so they are still processed in order.
+        - A message that returns False must not be acked or nacked, so that RabbitMQ delivers it again.
+        - Any other exception propagates to the caller.
+    """
+    while _consumer_running and ch.is_open:
+        try:
+            process_message(payload)
+            return True
+        except OperationalError as e:
+            logger.warning(f"PostgreSQL not reachable while processing a RabbitMQ message: {str(e).strip()}. Keeping the message and retrying in {settings.DB_CONNECT_RETRY_DELAY_SECONDS}s...")
+            # Unlike time.sleep(), this keeps the RabbitMQ connection alive.
+            ch.connection.sleep(settings.DB_CONNECT_RETRY_DELAY_SECONDS)
+    return False
+
 def queue_consume_task():
     """
     Consumes messages from RabbitMQ in a loop, reconnecting automatically on connection failures.
@@ -305,6 +339,7 @@ def queue_consume_task():
 
     Notes:
         - An undecodable message body is dropped (not requeued) - retrying cannot fix it.
+        - A message is kept while PostgreSQL cannot be reached, without counting as a failed attempt - see _process_when_connected().
         - Other processing failures are requeued and retried up to Q_CONSUME_MAX_ATTEMPTS times (tracked per body in _message_attempts), then dropped.
     """
     global _consumer_running
@@ -327,9 +362,11 @@ def queue_consume_task():
                         return
 
                     try:
-                        process_message(payload)
-                        ch.basic_ack(delivery_tag=method.delivery_tag)
-                        _message_attempts.pop(body, None)
+                        if _process_when_connected(ch, payload):
+                            ch.basic_ack(delivery_tag=method.delivery_tag)
+                            _message_attempts.pop(body, None)
+                        else:
+                            logger.info("RabbitMQ message left unacknowledged. It will be delivered again.")
                     except Exception:
                         attempts = _message_attempts.get(body, 0) + 1
                         _message_attempts[body] = attempts
