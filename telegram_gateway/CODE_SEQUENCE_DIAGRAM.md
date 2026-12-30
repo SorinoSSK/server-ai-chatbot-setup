@@ -559,7 +559,15 @@ sequenceDiagram
         else unrecognised type
             Handler->>Handler: log error, return (dropped)
             Consumer->>MQ: basic_ack
-        else processing raises an exception
+        else PostgreSQL cannot be reached
+            Handler-->>Consumer: OperationalError
+            loop until processed (_process_when_connected())
+                Consumer->>Consumer: connection.sleep(DB_CONNECT_RETRY_DELAY_SECONDS)
+                Consumer->>Handler: process_message(payload)
+            end
+            Consumer->>MQ: basic_ack
+            Note over Consumer,MQ: if the consumer stops or the channel closes first, the message is left unacked and delivered again
+        else processing raises any other exception
             Handler-->>Consumer: Exception propagates
             Consumer->>Consumer: _message_attempts[body] += 1
             alt attempts >= Q_CONSUME_MAX_ATTEMPTS
@@ -1068,6 +1076,10 @@ sequenceDiagram
             MQ-->>Consumer: AMQPConnectionError / StreamLostError / ChannelWrongStateError
             Consumer->>Consumer: log warning, sleep(Q_CONSUME_RETRY_DELAY)
             Consumer->>Consumer: loop -> reconnect
+        else only the channel closed
+            MQ-->>Consumer: ChannelClosedByBroker
+            Consumer->>Consumer: log exception, sleep(Q_CONSUME_RETRY_DELAY)
+            Consumer->>MQ: open a new channel
         else unexpected exception
             MQ-->>Consumer: Exception
             Consumer->>Consumer: log exception, sleep, retry

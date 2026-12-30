@@ -45,7 +45,6 @@ Condensed on 2026-12-28 from a longer record. Obsolete items were removed, and d
 | TG-12 | P2 | BUILD | Write the 9 gateway key behaviours on Postgres and stop using Redis (blocked by TG-14, switch-over also by `bot_sanctuary` BS-47) | 15 |
 | TG-11 | P2 | BUILD | A permanent `workspace_id` per chat (blocked by TG-12 and `bot_sanctuary` BS-33) | 15 |
 | TG-20 | P2 | BUILD | Retry a publish when RabbitMQ's host name cannot be found | 16 |
-| TG-21 | P2 | BUILD | Keep a message from `bot_sanctuary` during a Postgres outage | 15 |
 
 P3 items are listed only in their own sections.
 
@@ -491,7 +490,7 @@ Nine Redis keys become six tables, because `pending_retry` is dropped and the tw
   - 🟢 3.2.6 `insert_task()` returns `None` if the session is waiting to be reset, as you asked on 2026-12-30, so new messages no longer prolong the wait. It locks the session while it checks, so a task cannot be saved just after the session is marked. The user gets the same replies as in 3.2.1. The mark goes when the reset deletes the session (3.1.4), and the next message creates a new one.
   - 🟢 3.2.3 Look up by task ID, ignoring expired rows, and return the `chat_id` through its session. The reset still needs this to find the chat that asked for it. Replies find their chat through the session instead (step 3.3).
   - 🟢 3.2.4 Delete by task ID. The chat is no longer needed. `clear_task()` deletes every task of a user's session in a chat and keeps the session.
-  - 🟢 3.2.5 If Postgres cannot be reached, a reply from `bot_sanctuary` is retried up to `Q_CONSUME_MAX_ATTEMPTS` times. A poll answer or `delivery_failed` is logged and dropped. After an error reply has been sent, a failed delete is ignored so that the reply is not sent again, and the task stays until it expires.
+  - 🟢 3.2.5 If Postgres cannot be reached, a reply from `bot_sanctuary` is kept until it is back (TG-21). A poll answer or `delivery_failed` is logged and dropped. After an error reply has been sent, a failed delete is ignored so that the reply is not sent again, and the task stays until it expires.
 - 🟢 **Step 3.3** `pending_retry:<task_id>` → not carried over. You agreed on 2026-12-30 that a retry does not need to be stored. In Redis, deleting a finished task also deleted the only record of its chat, so a corrected reply had nowhere to go. The flag delayed that deletion. In Postgres the session keeps the chat, so a finished task can always be deleted. The flag also had a fault, found by reading the code: `bot_sanctuary` sends no `completed` after a poll or buttons, so a rejected one left the flag set and kept the corrected task open. Done on 2026-12-30.
   - 🟢 3.3.1 `get_chat_by_session()` finds the chat and user of a session.
   - 🟢 3.3.2 `process_message()` finds the chat with the `session_id` in the reply. A reply without one, or with an unknown one, is logged and dropped.
@@ -592,7 +591,13 @@ The full plan is in `bot_sanctuary/CODE_TODO.md` section 20. The gateway takes p
 - 🟡 **P2 · BUILD** [TG-12] Write the 9 key behaviours, keeping the retry, locking and expiry of the Redis layer, then stop using Redis. Only the alert state remains (step 3.9).
 - 🟢 **P2 · BUILD** [TG-15] Add the clean-up thread for expired tasks, drafts and polls. Done on 2026-12-30.
 - 🟢 **P2 · BUILD** Keep the pending-reset ceiling thread running after an error. Done on 2026-12-30. `_pending_reset_ceiling_loop()` logs the error and tries again on the next round. Before, one uncaught error stopped it until the gateway restarted, and the Postgres functions raise errors where the Redis ones handled their own.
-- 🔴 **P2 · BUILD** [TG-21] Keep a message from `bot_sanctuary` when Postgres is away for more than a few seconds. Found on 2026-12-30 with the whole gateway running. The consumer tries a message 5 times (`Q_CONSUME_MAX_ATTEMPTS`) without a pause, about 10 seconds in total, and then drops it. A reply was delivered after an outage of 5 seconds, and lost after 10. A lost `completed` leaves its task open for up to 24 hours, so a later reset waits its full hour. This goes against the aim of being crash-proof. A connection error could leave the message in the queue until Postgres is back, while any other error still counts towards the 5 attempts.
+- 🟢 **P2 · BUILD** [TG-21] Keep a message from `bot_sanctuary` when Postgres is away for more than a few seconds. Found and done on 2026-12-30.
+  - The consumer tried a message 5 times (`Q_CONSUME_MAX_ATTEMPTS`) without a pause, about 10 seconds in total, and then dropped it. A lost `completed` left its task open for up to 24 hours, so a later reset waited its full hour.
+  - `_process_when_connected()` in `utils_queue/queue.py` now keeps the message and tries again every 5 seconds (`DB_CONNECT_RETRY_DELAY_SECONDS`) until Postgres is back. You asked for the wait to be its own function. Any other error still counts towards the 5 attempts.
+  - Putting the message back in the queue was rejected, because `completed` could then overtake a reply, and a waiting reset would drop that reply.
+  - If the gateway stops or the channel closes during the wait, the message is not confirmed, so RabbitMQ delivers it again.
+  - A closed consume channel is now reopened. Before, only a closed connection was, so the consumer stayed stuck until a restart.
+  - Not covered: if Postgres is lost just after an error reply was sent, the task stays open until it expires (step 3.2.5).
 - 🔴 **P3 · DECIDE** [TG-22] Whether a waiting reset should also be applied when its last open task expires. Only `completed`, `error`, a restart or the one-hour limit ends the wait today, so the user is asked to come back later for up to an hour. Found on 2026-12-30.
 - 🔴 **P3 · DECIDE** [TG-16] Whether anything else should be wiped automatically, and after how long.
 - 🔴 **P3 · DECIDE** Whether to copy existing sessions from Redis at the switch-over. Without a copy, each chat starts a new conversation once.

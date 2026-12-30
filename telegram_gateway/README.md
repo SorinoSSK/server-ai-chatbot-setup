@@ -58,7 +58,7 @@ An unexpected error during startup is logged as critical with its traceback, the
 **RabbitMQ consumer loop** (`utils_queue/queue.py::queue_consume_task()`) - one iteration per message:
 - Consumes from `Q_CHANNEL_IN` via `basic_consume`.
 - Decodes the message body and passes it to `process_message()` (`utils_queue/message_handler.py`), which dispatches by `type` (poll/image/video/album/file/text/completed/error/session_reset) to the matching Telegram send call.
-- Acks on success. On failure, nacks with requeue up to `Q_CONSUME_MAX_ATTEMPTS`, then drops. Reconnects automatically on a connection-level failure.
+- Acks on success. While PostgreSQL cannot be reached, keeps the message and retries every `DB_CONNECT_RETRY_DELAY_SECONDS` (`_process_when_connected()`), so nothing is lost and later messages wait in order. On any other failure, nacks with requeue up to `Q_CONSUME_MAX_ATTEMPTS`, then drops. Reconnects automatically on a connection-level failure, and reopens a closed channel.
 
 **Telegram long-polling loop** (`utils_telegram/gateway_inbound.py::poll_updates()`) - one iteration per `getUpdates` call:
 - Calls `getUpdates` with the current `offset` and `TELEGRAM_ALLOWED_UPDATES`, holding the connection open for up to `TELEGRAM_POLL_TIMEOUT` seconds.
@@ -256,7 +256,7 @@ Redis holds a single key, `tier2_alert_armed` (`1` or `0`, no expiry), which say
 | Q_PUSH_MAX_ATTEMPTS / Q_PUSH_RETRY_DELAY | Retry behaviour when publishing a task. |
 | Q_HEARTBEAT / Q_BLOCKED_CONNECTION_TIMEOUT | RabbitMQ connection health parameters. |
 | Q_CONSUME_RETRY_DELAY | Delay before the consumer loop reconnects after a connection-level failure. |
-| Q_CONSUME_MAX_ATTEMPTS | Retry attempts for a message that fails to process before it is dropped. |
+| Q_CONSUME_MAX_ATTEMPTS | Retry attempts for a message that fails to process before it is dropped. An unreachable PostgreSQL does not count. |
 | Q_CONSUMER_STOP_TIMEOUT | Maximum seconds to wait at shutdown for the consumer to finish its current message (default 10). |
 
 #### Redis
@@ -281,7 +281,7 @@ Redis holds a single key, `tier2_alert_armed` (`1` or `0`, no expiry), which say
 | DB_QUEUE_TIMEOUT_SECONDS | Longest wait in the queue before a request fails (default 30). |
 | DB_QUEUE_DRAIN_SECONDS | Time given to current requests at shutdown before the queue is cleared (default 5). |
 | DB_CONNECT_TIMEOUT_SECONDS | Limit on one connection attempt. |
-| DB_CONNECT_RETRY_DELAY_SECONDS | Delay between startup connection attempts while PostgreSQL is unreachable. |
+| DB_CONNECT_RETRY_DELAY_SECONDS | Delay between startup connection attempts, and between retries of a RabbitMQ message, while PostgreSQL is unreachable. |
 | DB_QUERY_MAX_ATTEMPTS / DB_QUERY_RETRY_DELAY_SECONDS | Total attempts for a query whose connection fails, and the delay between them (default 3 and 1). |
 
 ### Task Queue Payload (gateway -> backend)
@@ -626,7 +626,9 @@ flowchart TD
         Q1["basic_consume Q_CHANNEL_IN"] --> Q2["process_message() dispatches by type"]
         Q2 --> Q3{"Handled OK?"}
         Q3 -- yes --> Q4["ack"]
-        Q3 -- no --> Q5["nack + requeue, up to Q_CONSUME_MAX_ATTEMPTS"]
+        Q3 -- PostgreSQL unreachable --> Q6["keep the message, wait DB_CONNECT_RETRY_DELAY_SECONDS"]
+        Q6 --> Q2
+        Q3 -- other failure --> Q5["nack + requeue, up to Q_CONSUME_MAX_ATTEMPTS"]
         Q4 --> Q1
         Q5 --> Q1
     end
