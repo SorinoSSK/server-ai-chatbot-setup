@@ -245,8 +245,10 @@ class Settings:
         self.PENDING_RESET_MAX_WAIT_SECONDS                     = get_env_int("PENDING_RESET_MAX_WAIT_SECONDS", DEFAULT_PENDING_RESET_MAX_WAIT_SECONDS)
         self.PENDING_RESET_SWEEP_INTERVAL_SECONDS               = get_env_int("PENDING_RESET_SWEEP_INTERVAL_SECONDS", DEFAULT_PENDING_RESET_SWEEP_INTERVAL_SECONDS)
 
-        # Expired task, draft and poll clean-up
+        # Task expiry, and the clean-up of expired tasks, drafts and polls
+        DEFAULT_TASK_MAPPING_TTL_SECONDS                        = 86400  # how long a task is kept in PostgreSQL (24h)
         DEFAULT_TASK_RESET_INTERVAL_SECONDS                     = 3600   # how often expired tasks, drafts and polls are cleared (1h)
+        self.TASK_MAPPING_TTL_SECONDS                           = get_env_int("TASK_MAPPING_TTL_SECONDS", DEFAULT_TASK_MAPPING_TTL_SECONDS)
         self.TASK_RESET_INTERVAL_SECONDS                        = get_env_int("TASK_RESET_INTERVAL_SECONDS", DEFAULT_TASK_RESET_INTERVAL_SECONDS)
 
         # Event types Telegram is asked to deliver - restricts what getUpdates returns server-side (does not filter by chat).
@@ -287,36 +289,6 @@ class Settings:
         self.Q_CONSUME_MAX_ATTEMPTS                             = get_env_int("Q_CONSUME_MAX_ATTEMPTS", DEFAULT_Q_CONSUME_MAX_ATTEMPTS)
         self.Q_CONSUMER_STOP_TIMEOUT                            = get_env_int("Q_CONSUMER_STOP_TIMEOUT", DEFAULT_Q_CONSUMER_STOP_TIMEOUT)
         self.Q_CONNECT_RETRY_DELAY_SECONDS                      = get_env_int("Q_CONNECT_RETRY_DELAY_SECONDS", DEFAULT_Q_CONNECT_RETRY_DELAY_SECONDS)
-
-        # Redis Connection
-        DEFAULT_REDIS_HOST                                      = "chatbot-redis"
-        DEFAULT_REDIS_PORT                                      = 6379
-        DEFAULT_REDIS_USERNAME                                  = ""
-        DEFAULT_REDIS_PASSWORD                                  = ""
-        DEFAULT_REDIS_DB                                        = 0
-        DEFAULT_REDIS_SOCKET_CONNECT_TIMEOUT                    = 5
-        DEFAULT_REDIS_SOCKET_TIMEOUT                            = 5
-        DEFAULT_REDIS_SOCKET_KEEPALIVE                          = True
-        DEFAULT_REDIS_HEALTH_CHECK_INTERVAL                     = 30
-        DEFAULT_REDIS_TASK_RETRY_DELAY                          = 1
-        DEFAULT_REDIS_TASK_MAX_ATTEMPTS                         = 5
-        DEFAULT_REDIS_TASK_MAPPING_TTL_SECONDS                  = 86400
-        DEFAULT_REDIS_CONNECT_RETRY_DELAY_SECONDS               = 5      # delay between startup connection attempts while Redis is not yet reachable (see initialise_redis_connection())
-        DEFAULT_REDIS_FORCE_INFINITE_RETRY                      = False
-        self.REDIS_HOST                                         = os.getenv("REDIS_HOST") or DEFAULT_REDIS_HOST
-        self.REDIS_PORT                                         = get_env_int("REDIS_PORT", DEFAULT_REDIS_PORT)
-        self.REDIS_USERNAME                                     = os.getenv("REDIS_USERNAME") or DEFAULT_REDIS_USERNAME
-        self.REDIS_PASSWORD                                     = os.getenv("REDIS_PASSWORD") or DEFAULT_REDIS_PASSWORD
-        self.REDIS_DB                                           = get_env_int("REDIS_DB", DEFAULT_REDIS_DB, minimum=0)
-        self.REDIS_SOCKET_CONNECT_TIMEOUT                       = get_env_int("REDIS_SOCKET_CONNECT_TIMEOUT", DEFAULT_REDIS_SOCKET_CONNECT_TIMEOUT)
-        self.REDIS_SOCKET_TIMEOUT                               = get_env_int("REDIS_SOCKET_TIMEOUT", DEFAULT_REDIS_SOCKET_TIMEOUT)
-        self.REDIS_SOCKET_KEEPALIVE                             = get_env_bool("REDIS_SOCKET_KEEPALIVE", DEFAULT_REDIS_SOCKET_KEEPALIVE)
-        self.REDIS_HEALTH_CHECK_INTERVAL                        = get_env_int("REDIS_HEALTH_CHECK_INTERVAL", DEFAULT_REDIS_HEALTH_CHECK_INTERVAL)
-        self.REDIS_TASK_RETRY_DELAY                             = get_env_int("REDIS_TASK_RETRY_DELAY", DEFAULT_REDIS_TASK_RETRY_DELAY)
-        self.REDIS_TASK_MAX_ATTEMPTS                            = get_env_int("REDIS_TASK_MAX_ATTEMPTS", DEFAULT_REDIS_TASK_MAX_ATTEMPTS)
-        self.REDIS_TASK_MAPPING_TTL_SECONDS                     = get_env_int("REDIS_TASK_MAPPING_TTL_SECONDS", DEFAULT_REDIS_TASK_MAPPING_TTL_SECONDS)
-        self.REDIS_CONNECT_RETRY_DELAY_SECONDS                  = get_env_int("REDIS_CONNECT_RETRY_DELAY_SECONDS", DEFAULT_REDIS_CONNECT_RETRY_DELAY_SECONDS)
-        self.REDIS_FORCE_INFINITE_RETRY                         = get_env_bool("REDIS_FORCE_INFINITE_RETRY", DEFAULT_REDIS_FORCE_INFINITE_RETRY)
 
         # Postgres Connection
         DEFAULT_DB_HOST                                         = "chatbot-postgres"

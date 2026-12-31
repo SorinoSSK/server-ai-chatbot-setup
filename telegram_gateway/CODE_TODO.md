@@ -26,7 +26,7 @@ Condensed on 2026-12-28 from a longer record. Obsolete items were removed, and d
 | 12 | Failed-delivery retry and message length | 🟡 Ongoing | Caption overflow (TG-03) |
 | 13 | `billing_exhausted` message and button | 🔴 Open | Decide the button's action (TG-07) |
 | 14 | Captioned media sent straight away | 🟡 Ongoing | Live test (TG-01) |
-| 15 | Postgres and `workspace_id` | 🟡 Ongoing | Create the tables (TG-14) |
+| 15 | Postgres and `workspace_id` | 🟡 Ongoing | Rebuild and start the gateway without Redis (TG-12) |
 | 16 | Start-up and shutdown concerns | 🟡 Ongoing | Publish retry (TG-20) |
 | 17 | "Gather thoughts" command | 🟡 Ongoing | Live test (TG-23) |
 
@@ -42,11 +42,10 @@ Condensed on 2026-12-28 from a longer record. Obsolete items were removed, and d
 | TG-07 | P2 | DECIDE | What the `billing_exhausted` button does | 13 |
 | TG-09 | P2 | DECIDE, BUILD | A separate whitelist for `coding_allowed` | 3 |
 | TG-10 | P2 | BUILD, DOC | The `billing_exhausted` message and button (blocked by TG-07) | 13 |
-| TG-14 | P2 | BUILD | Create the 6 gateway tables at startup (sessions, tasks, drafts, polls and persistent done; alert state remains) | 15 |
-| TG-12 | P2 | BUILD | Write the 9 gateway key behaviours on Postgres and stop using Redis (blocked by TG-14, switch-over also by `bot_sanctuary` BS-47) | 15 |
+| TG-12 | P2 | BUILD | Write the 9 gateway key behaviours on Postgres and stop using Redis (rebuilding the image and a live start remain, switch-over blocked by `bot_sanctuary` BS-47) | 15 |
 | TG-11 | P2 | BUILD | A permanent `workspace_id` per chat (blocked by TG-12 and `bot_sanctuary` BS-33) | 15 |
 | TG-20 | P2 | BUILD | Retry a publish when RabbitMQ's host name cannot be found | 16 |
-| TG-23 | P2 | TEST | The "gather thoughts" command on a live bot (blocked by the `bot_sanctuary` side) | 17 |
+| TG-23 | P2 | TEST | The "gather thoughts" command on a live bot | 17 |
 
 P3 items are listed only in their own sections.
 
@@ -144,7 +143,7 @@ P3 items are listed only in their own sections.
 - The gateway waits for Postgres and RabbitMQ at startup instead of crashing. Postgres was added on 2026-12-28.
 
 **Behaviour**
-- Postgres and RabbitMQ are retried every 5 seconds without a limit, and each attempt is logged. A stop request ends the wait. A host name that cannot be found is retried too. Redis is tried once unless `REDIS_FORCE_INFINITE_RETRY` is on.
+- Postgres and RabbitMQ are retried every 5 seconds without a limit, and each attempt is logged. A stop request ends the wait. A host name that cannot be found is retried too. Redis is no longer used since 2026-12-31 (section 15, step 3.9).
 - A wrong password is also retried forever.
 
 **Why**
@@ -324,7 +323,7 @@ P3 items are listed only in their own sections.
 **In short:** This is the gateway half of the direction you set on 2026-12-28 (`bot_sanctuary/CODE_TODO.md` section 20). It replaces the earlier `memory_id` plan. The gateway connects to Postgres at startup with the login it shares with `bot_sanctuary` (`utils_postgres/database.py`), but stores nothing there yet. On 2026-12-29 you decided that Postgres is the source of truth and that state must survive a crash, so the 6 tables and the 9 key behaviours can be built. The queue adapter is done. `workspace_id` still waits for BS-33.
 
 **Behaviour today**
-- Sessions, tasks, polls, drafts and waiting resets are stored in Postgres since 2026-12-30, once the gateway is restarted with this code. The alert state is still stored in Redis.
+- Sessions, tasks, polls, drafts and waiting resets are stored in Postgres since 2026-12-30, and the alert state since 2026-12-31, once the gateway is restarted with this code.
 - `session_id` is the only identifier sent to `bot_sanctuary`, and it changes on every reset.
 
 **Proposed behaviour**
@@ -373,7 +372,7 @@ Steps 1, 2 and 3 are the gateway's and are listed below. Steps 1, 4 and 5 are `b
 - **A retry after a lost commit can see its own earlier change.** An insert then looks like a duplicate, and a read-and-clear looks already cleared. The steps affected say how to handle it.
 - **The queue will rarely be used.** With a few chats, 20 connections are unlikely to fill, so only a deliberate test will show that it works.
 
-**Step 2: create 6 tables for the gateway (TG-14)**
+**Step 2: create the gateway's 5 tables (TG-14)**
 
 - 🟢 **Step 2.1** Create `gateway_sessions`, the current session of each user in a chat. Done on 2026-12-29.
   - 🟢 2.1.1 Chat and user together as the primary key, so each user has one session per chat.
@@ -399,17 +398,17 @@ Steps 1, 2 and 3 are the gateway's and are listed below. Steps 1, 4 and 5 are `b
   - 🟢 2.4.6 No `user_id`. Redis stores who answered, but no code reads it.
 - 🟢 **Step 2.5** `gateway_pending_resets`, resets waiting for tasks to finish. **Not needed**, decided on 2026-12-30, so this table is not created.
   - 🟢 2.5.1 `pending_reset` in `gateway_sessions` (2.1.3) says who is waiting, and `session_reset_trigger` in `gateway_persistent` (step 2.8) says since when. The task ID was only used in log messages and is no longer kept.
-- 🔴 **Step 2.6** Create `gateway_alert_state`, whether an alert is outstanding.
-  - 🔴 2.6.1 Allow a single row only.
-  - 🔴 2.6.2 No starting row needed, because a missing row means armed.
+- 🟢 **Step 2.6** Store whether an alert is outstanding. Done on 2026-12-31 as the column `tier2_alert_armed` in `gateway_persistent`. A separate `gateway_alert_state` table was planned first and is **not needed**, because `gateway_persistent` already holds one row of values that survive a restart.
+  - 🟢 2.6.1 `TRUE` means that no alert is outstanding, and is the default. The Redis key was not set on 2026-12-31, so there is no value to copy.
+  - 🟢 2.6.2 `initialise_database()` adds the column with `ALTER TABLE ... ADD COLUMN IF NOT EXISTS`, because the table already exists and `CREATE TABLE IF NOT EXISTS` would not change it. Tested in a temporary schema with a new database, an existing table and a second startup, which keeps a stored `FALSE`. The live table gets the column at the next gateway restart.
 - 🟢 **Step 2.8** Create `gateway_persistent`, values for the whole gateway that must survive a restart. Added on 2026-12-30, as you asked.
   - 🟢 2.8.1 `session_reset_trigger`, when a session reset was triggered. Null means that no reset is outstanding. You did not name a type. `TIMESTAMPTZ` was chosen because the one-hour limit on a waiting reset needs the time it started.
   - 🟢 2.8.2 `initialise_database()` inserts one null row if the table is empty, so a restart keeps the stored time. There should only be one row at any point in time. A comment states this, but the table does not enforce it.
   - 🟢 2.8.3 `update_session_reset_trigger()` and `clear_session_reset_trigger()` in `utils_postgres/persistent.py` set the current time and null.
   - 🟢 2.8.4 `get_session_reset_trigger()` reads the time, and `session_reset_handler.py` uses all three (step 3.8).
-- 🟡 **Step 2.7** Call the table creation from `initialise_application()`.
+- 🟢 **Step 2.7** Call the table creation from `initialise_application()`.
   - 🟢 2.7.1 `initialise_database()` in `utils_postgres/database.py` creates the tables through `request_postgres_connection()`. The functions that use a table are in its own file, such as `user_session.py`.
-  - 🟡 2.7.2 Add the tables to that function one at a time, as you asked on 2026-12-29. They are created together in one transaction at startup. The session, task, draft, poll and persistent tables are done.
+  - 🟢 2.7.2 Add the tables to that function one at a time, as you asked on 2026-12-29. They are created together in one transaction at startup. All five are done.
   - 🟢 2.7.3 It is the first step in the list passed to `_run_startup_steps()`, before `start_queue_consumer`.
   - 🟢 2.7.4 Retry if the connection is lost, and stop start-up only for an unexpected error. `initialise_application()` already does both.
   - 🟢 2.7.5 Test on an empty database, then again with the tables already there. Done on 2026-12-30.
@@ -451,15 +450,13 @@ CREATE TABLE IF NOT EXISTS gateway_polls (
     expires_at TIMESTAMPTZ NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS gateway_alert_state (
-    id BOOLEAN PRIMARY KEY DEFAULT TRUE CHECK (id),
-    armed BOOLEAN NOT NULL DEFAULT TRUE
-);
-
 -- There should only be one row in this table at any point in time.
 CREATE TABLE IF NOT EXISTS gateway_persistent (
     session_reset_trigger TIMESTAMPTZ
 );
+
+-- Adds the column to a table created before it existed.
+ALTER TABLE gateway_persistent ADD COLUMN IF NOT EXISTS tier2_alert_armed BOOLEAN NOT NULL DEFAULT TRUE;
 ```
 
 - Names start with `gateway_` because both services share one database and schema.
@@ -467,15 +464,14 @@ CREATE TABLE IF NOT EXISTS gateway_persistent (
 - A task stores its session instead of its chat. The first design copied the Redis layout, where every entry had to carry its own chat. You corrected this on 2026-12-30.
 - `user_id` is kept with the session only. The gateway serves private chats, where it equals the chat ID, and no code reads it from a task.
 - A draft and a poll are linked to their session in the same way as a task. A poll has no foreign key to its task, because it can outlive it.
-- The check on `gateway_alert_state.id` allows only one row.
 
 **Step 2: points to note**
-- **The order at startup matters.** The RabbitMQ consumer starts before Redis is opened today, which works because Redis connects on first use. Tables must exist before the consumer handles its first message.
+- **The order at startup matters.** Tables must exist before the consumer handles its first message.
 - **`CREATE TABLE IF NOT EXISTS` never changes an existing table.** Once the tables hold data, a new column needs its own `ALTER TABLE` statement.
 
 **Step 3: write 9 behaviours for the gateway, one per key (TG-12)**
 
-Nine Redis keys become six tables, because `pending_retry` is dropped and the two lists become queries. The session and task functions have new names and arguments, so their callers change at the switch-over.
+Nine Redis keys become five tables, because the waiting resets and the alert state are columns, `pending_retry` is dropped and the two lists become queries. The session and task functions have new names and arguments, so their callers change at the switch-over.
 
 - 🟡 **Step 3.1** `session:<chat_id>` → `gateway_sessions`. Return the chat's session, or create one if there is none. Two callers at once must get the same session. It never expires. List every chat that has a session, for the global reset. Functions: `generate_session()` (replaced on 2026-12-30), `reset_session()` (removed on 2026-12-30), `get_all_session_chat_ids()` (replaced on 2026-12-30). `insert_session()`, `get_session()`, `get_session_by_task()`, `get_chat_by_session()`, `get_all_pending_reset_sessions()`, `update_session_pending_reset()` and `delete_session()` exist in `utils_postgres/user_session.py`. `reset_session()` still uses Redis.
   - 🟢 3.1.1 Insert only if the user has no session in the chat, then return the stored one, so two callers get the same ID. Looking up and deleting a session need both the chat and the user.
@@ -536,10 +532,12 @@ Nine Redis keys become six tables, because `pending_retry` is dropped and the tw
   - 🟢 3.8.3 The mark is deleted together with the session, so a crash before that repeats the reset instead of losing it. The trigger is cleared once no session is waiting.
   - 🟢 3.8.4 If Postgres is lost when a task finishes, the error is logged and the session stays marked. Raising it would process the message again and repeat an error reply to the user. The reset then waits for the one-hour limit or the next startup.
   - 🟡 3.8.7 Known limits. One time applies to every session, so a second reset restarts the hour for those already waiting. If the last waiting session finishes at the moment a new reset starts, the new time can be cleared and the new reset is forced early, but not lost.
-- 🔴 **Step 3.9** `tier2_alert_armed` → `gateway_alert_state`. Read and set the flag. A missing row or a failed read means armed. Functions: `get_tier2_alert_armed()`, `set_tier2_alert_armed()`.
-  - 🔴 3.9.1 Read the flag, treating a missing row or a failure as armed.
-  - 🔴 3.9.2 Set the flag, creating the row the first time.
-  - 🔴 3.9.3 Test that an alert left open before a restart still gets its recovery notice.
+- 🟡 **Step 3.9** `tier2_alert_armed` → `tier2_alert_armed` in `gateway_persistent`. Read and set the flag. Functions: `get_tier2_alert_armed()`, `set_tier2_alert_armed()`. The column (step 2.6) and both functions in `utils_postgres/persistent.py` replaced the Redis ones on 2026-12-31. The gateway no longer connects to Redis once it is restarted with this code.
+  - 🟢 3.9.1 Read the flag at startup. Done on 2026-12-31. A failed read is raised, so the startup step is repeated until Postgres answers. The first plan treated a failure as armed, which could lose a recovery notice.
+  - 🟢 3.9.2 Set the flag. Done on 2026-12-31. `_save_tier2_alert_state()` in `error_handling.py` logs a failed save instead of raising it, because the Postgres functions raise errors where the Redis ones returned `False`. Otherwise a database outage would stop the alert from being sent. After a failed save, a restart loads the previous state, so one recovery notice can be lost or repeated.
+  - 🟢 3.9.3 Test that an alert left open before a restart still gets its recovery notice. Done on 2026-12-31 with a real database, a simulated restart, and stand-ins for RabbitMQ and Telegram. The live test is TG-05.
+  - 🟡 3.9.4 Remove what is left of Redis in the gateway. The connect and close steps, `utils_redis/`, the `redis` package and the `REDIS_*` settings were removed on 2026-12-31. `REDIS_TASK_MAPPING_TTL_SECONDS` sets when a task in Postgres expires, so it was renamed to `TASK_MAPPING_TTL_SECONDS` and is still 24 hours. Every module was imported with the `redis` package blocked to confirm that none needs it. The gateway's Redis login and its `depends_on` were removed from `compose.dev.yml` and `setup.sh` on the same day, and the README and the sequence diagram describe Postgres instead. Still to do: rebuild the image, which still contains the package, recreate the container, and check that it starts without Redis.
+  - 🟢 3.9.5 Keep the Redis container, its health check and the account the check logs in with, as you asked on 2026-12-31. `bot_sanctuary` stopped using Redis later the same day, so you then asked for all of it to be removed. The service, the check and the accounts are gone from `compose.dev.yml`. The running container is removed at the switch-over (`bot_sanctuary/CODE_TODO.md` section 20, step 6.4).
 
 Rules that apply to all of step 3:
 - Each function repeats its `with request_postgres_connection()` block a limited number of times after an `OperationalError`, then returns its usual failure value. The settings for this replace `REDIS_TASK_MAX_ATTEMPTS` and `REDIS_TASK_RETRY_DELAY`.
@@ -566,8 +564,7 @@ Rules that apply to all of step 3:
 | `gateway_drafts` | Yes | 1 hour after creation |
 | `gateway_polls` | Yes | 10 minutes after creation or the last answer |
 | `gateway_sessions` | No | Only a reset removes it. Wiping it would end a conversation |
-| `gateway_alert_state` | No | A single row |
-| `gateway_persistent` | No | A single row, set to null instead of deleted |
+| `gateway_persistent` | No | A single row, whose values are changed instead of deleted |
 | `sanctuary_active_tasks` | No | An old row means unfinished work, which startup needs to find |
 | `sanctuary_alert_throttle` | No | A single row, whose times are checked when read |
 
@@ -584,13 +581,13 @@ Rules that apply to all of step 3:
 **Plan: gateway stages**
 
 The full plan is in `bot_sanctuary/CODE_TODO.md` section 20. The gateway takes part in these stages:
-- **Stage 2, Postgres (TG-13, TG-14, TG-12).** The connection pool, shared login and queue are done. Build the tables, then the key behaviours. Switch over with no open tasks and after the SSD passes its write test (`bot_sanctuary` BS-47), then remove Redis.
+- **Stage 2, Postgres (TG-13, TG-14, TG-12).** The connection pool, shared login, queue and tables are done. Finish the key behaviours. Switch over with no open tasks and after the SSD passes its write test (`bot_sanctuary` BS-47), then remove Redis.
 - **Stage 4, workspace (TG-11).** Create `workspace_id` once per chat and send it beside `session_id`.
 - **Stage 7, reset.** The refresh command and its whitelist stay as they are. `bot_sanctuary` consolidates before it clears.
 
 **Still open**
-- 🟡 **P2 · BUILD** [TG-14] Create the 6 tables at startup. The session, task, draft, poll and persistent tables are done. The alert state remains, and `gateway_pending_resets` is not needed (step 2.5).
-- 🟡 **P2 · BUILD** [TG-12] Write the 9 key behaviours, keeping the retry, locking and expiry of the Redis layer, then stop using Redis. Only the alert state remains (step 3.9).
+- 🟢 **P2 · BUILD** [TG-14] Create the tables at startup. Done on 2026-12-31. Five tables hold everything: sessions, tasks, drafts, polls and persistent. Of the 6 first planned, `gateway_pending_resets` and `gateway_alert_state` are not needed (steps 2.5 and 2.6), and `gateway_persistent` was added.
+- 🟡 **P2 · BUILD** [TG-12] Write the 9 key behaviours, keeping the retry, locking and expiry of the Redis layer, then stop using Redis. The alert state moved on 2026-12-31. Redis is gone from the code, the deployment files and the documentation. Rebuilding the image and a live start remain (step 3.9.4), with the open points in step 3.
 - 🟢 **P2 · BUILD** [TG-15] Add the clean-up thread for expired tasks, drafts and polls. Done on 2026-12-30.
 - 🟢 **P2 · BUILD** Keep the pending-reset ceiling thread running after an error. Done on 2026-12-30. `_pending_reset_ceiling_loop()` logs the error and tries again on the next round. Before, one uncaught error stopped it until the gateway restarted, and the Postgres functions raise errors where the Redis ones handled their own.
 - 🟢 **P2 · BUILD** [TG-21] Keep a message from `bot_sanctuary` when Postgres is away for more than a few seconds. Found and done on 2026-12-30.
@@ -663,7 +660,7 @@ The full plan is in `bot_sanctuary/CODE_TODO.md` section 20. The gateway takes p
 
 **Status:** 🟡 Ongoing
 
-**In short:** Any allowed user can send "<bot's name> gather thoughts" to have their own conversation summarised and then carry on. The gateway side is built, but `bot_sanctuary` does not support the request yet.
+**In short:** Any allowed user can send "<bot's name> gather thoughts" to have their own conversation summarised and then carry on. Both sides are built (`bot_sanctuary/CODE_TODO.md` section 22), and the command works on the live bot.
 
 **What was done (2026-12-31)**
 - `_is_summarise_command()` in `gateway_inbound.py` recognises the phrase, and `_handle_update()` then sends a `session_compact_request`.
@@ -681,5 +678,4 @@ The full plan is in `bot_sanctuary/CODE_TODO.md` section 20. The gateway takes p
 - The conversation is summarised, not cleared, so the rule that no chat can reset only itself (section 1) still holds.
 
 **Still open**
-- 🔴 **P2 · TEST** [TG-23] Test the command on the live bot, with and without a draft waiting. `bot_sanctuary` must support `session_compact_request` first, because it would otherwise treat it as an empty message. Do not restart the gateway with this code before then.
-- 🔴 **P2 · TEST** Unverified: that Claude's `/compact` works in the `bot_sanctuary` container. It failed on 2026-12-31 because `bot_directory/claude` belongs to `root` and the application cannot write to it.
+- 🟡 **P2 · TEST** [TG-23] Test the command on the live bot while a draft is waiting, and from a chat that is not an administrator's. It worked on 2026-12-31 as a normal message.

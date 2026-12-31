@@ -9,7 +9,7 @@
 #   - Starts/stops every LLM provider's own always-on service, ahead of the LLM credential smoke test.
 #   - One-off LLM credential smoke test performed during startup.
 #   - One-off git host sync (generating any newly-needed deploy keypair/ssh_config Host block) then resolution/diagnostic performed during startup (settings.GIT_HOSTS against GIT_SSH_DIR's own ssh_config).
-#   - PostgreSQL connection pool initialisation.
+#   - PostgreSQL connection pool initialisation and table creation.
 #   - RabbitMQ consume connection and background consumer lifecycle management.
 #   - Unconditional bot_started broadcast on every startup, ahead of crash recovery.
 #   - Crash-recovery sweep for sessions left dangling by a prior run.
@@ -44,8 +44,7 @@ from .utils_queue.queue import (
     close_rabbitmq_connection,
     RabbitMQPublisher
 )
-from .utils_postgres.database import initialise_postgres_connection, close_postgres_connection
-from .utils_redis.database import close_redis_connection
+from .utils_postgres.database import initialise_postgres_connection, initialise_database, close_postgres_connection
 from .utils_workspace.git_hosts import sync_git_hosts, resolve_git_hosts
 from .utils_session.session_worker import (
     clear_all_session_directories,
@@ -126,7 +125,7 @@ def initialise_application(shutdown_event: ShutdownSignal) -> bool:
     """
     Runs application startup steps.
 
-    Starts every LLM provider's own always-on service, performs the LLM credential smoke test, syncs then resolves settings.GIT_HOSTS against GIT_SSH_DIR's own ssh_config, opens the PostgreSQL connection pool, establishes the RabbitMQ consume connection, broadcasts bot_started, recovers any sessions left dangling by a prior run, starts the optional timed session reset schedule, and starts the background message consumer.
+    Starts every LLM provider's own always-on service, performs the LLM credential smoke test, syncs then resolves settings.GIT_HOSTS against GIT_SSH_DIR's own ssh_config, opens the PostgreSQL connection pool, establishes the RabbitMQ consume connection, creates the PostgreSQL tables, broadcasts bot_started, recovers any sessions left dangling by a prior run, starts the optional timed session reset schedule, and starts the background message consumer.
 
     Args:
         shutdown_event (ShutdownSignal):
@@ -155,6 +154,7 @@ def initialise_application(shutdown_event: ShutdownSignal) -> bool:
         elif not initialise_rabbitmq_connection(shutdown_event):
             return False
         elif not _run_startup_steps([
+            initialise_database,
             _push_bot_started,
             resync_orphaned_sessions,
             start_session_reset_schedule,
@@ -173,7 +173,7 @@ def terminate_application() -> None:
     """
     Runs application shutdown steps.
 
-    Stops the timed session reset schedule and accepting new messages, allows active session workers to finish their current work, stops every LLM provider's own always-on service, then closes the RabbitMQ, Redis and PostgreSQL connections.
+    Stops the timed session reset schedule and accepting new messages, allows active session workers to finish their current work, stops every LLM provider's own always-on service, then closes the RabbitMQ and PostgreSQL connections.
 
     Args:
         None
@@ -189,7 +189,6 @@ def terminate_application() -> None:
     shutdown_all_session_workers()
     terminate_llm_services()
     close_rabbitmq_connection()
-    close_redis_connection()
     close_postgres_connection()
     logger.info("Bot Sanctuary application terminated.")
 

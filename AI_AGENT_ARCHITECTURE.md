@@ -16,7 +16,7 @@ High-level container list and communication diagram for the Telegram-driven AI c
 | 8 | **Repo/Git Container** | Owns all git credentials and all git operations — pulls (only when user allows), pushes, manages working copies/branches, prepares diff artifacts, and wipes working state on an actual reject. Never exposed to the internet. |
 | 9 | **Review API** | Thin, purpose-built gateway. Mints the tokenised link + bearer token, serves the diff to the frontend, accepts Accept/Reject/Revision decisions, enforces TTL and invalidates on decision or reject. The only container that talks to the public frontend. |
 | 10 | **Reverse Proxy / Ingress** | The single container actually exposed to the internet. Terminates TLS, routes only to Review API endpoints. Nothing else in the stack is reachable externally. |
-| 11 | **Redis (or similar TTL store)** | Holds token/session TTLs and in-memory debate/task state (turn history, accumulated feedback brief). Supports the day-long auto-expiry and the user-triggered global reset. |
+| 11 | **PostgreSQL** | Holds token/session expiry times and debate/task state (turn history, accumulated feedback brief). Expired rows are ignored when read and cleaned up by the application that owns them. Supports the day-long auto-expiry and the user-triggered global reset. |
 
 Not a container, but part of the same design: the **isolated Docker bridge network** these all sit on, plus **ephemeral sandbox containers** (dynamically created/destroyed per test run by #7 — not a standing service), and the **Netlify-hosted frontend**, which is external and only ever talks to the Reverse Proxy.
 
@@ -40,7 +40,7 @@ Not a container, but part of the same design: the **isolated Docker bridge netwo
                               └────────┬────────┘   │ token/session TTL
                                        │             ▼
                               ┌────────┴────────┐  ┌─────────┐
-                              │  Repo/Git        │  │  Redis  │
+                              │  Repo/Git        │  │Postgres │
                               │  Container       │  └────┬────┘
                               └────────┬────────┘       │ task state / TTL
                                        │                 │

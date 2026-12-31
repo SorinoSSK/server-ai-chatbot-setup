@@ -9,6 +9,7 @@
 #   - query_via_api() - sends a prompt to Claude via an Anthropic API key, always one-shot.
 #   - initialise_claude()/terminate_claude() - starts/stops claude_session_service.py's persistent Claude session platform.
 #   - terminate_session(session_dir) - tears down every live, in-memory Claude client anchored anywhere under session_dir.
+#   - get_context_usage(session_dir) - reads a live Claude session's current context window usage.
 #
 # Notes       :
 #   - Claude's credential is resolved once at startup by initialise_claude(), not per call.
@@ -32,11 +33,11 @@ import logging
 
 from pathlib import Path
 
-from claude_agent_sdk import AssistantMessage, ClaudeAgentOptions, ResultMessage, TextBlock, ToolResultBlock, ToolUseBlock, query as claude_query
+from claude_agent_sdk import AssistantMessage, ClaudeAgentOptions, ContextUsageResponse, ResultMessage, SystemMessage, TextBlock, ToolResultBlock, ToolUseBlock, query as claude_query
 
 from ....config import settings
 from ..agent_persona import call_name_from_session_dir, parse_agent
-from ..services.claude_session_service import destroy_sessions_under, query_via_service, start_claude_session_service, stop_claude_session_service
+from ..services.claude_session_service import context_usage_via_service, destroy_sessions_under, query_via_service, start_claude_session_service, stop_claude_session_service
 
 # =============================================================================
 # G L O B A L   V A R I A B L E
@@ -160,6 +161,7 @@ async def _collect_claude_response(prompt: str, options: ClaudeAgentOptions | No
     """
     parts: list[str] = []
     session_id: str | None = None
+    compacted = False
     async for message in claude_query(prompt=prompt, options=options):
         if isinstance(message, AssistantMessage):
             for block in message.content:
@@ -169,12 +171,17 @@ async def _collect_claude_response(prompt: str, options: ClaudeAgentOptions | No
                     logger.info(f"Claude tool_use: name={block.name!r} input={block.input} session_dir={session_dir}")
                 elif isinstance(block, ToolResultBlock):
                     logger.info(f"Claude tool_result: tool_use_id={block.tool_use_id} is_error={block.is_error} content={block.content} session_dir={session_dir}")
+        elif isinstance(message, SystemMessage) and message.subtype == "compact_boundary":
+            compacted = True
         elif isinstance(message, ResultMessage):
             session_id = message.session_id
             # Diagnostic logging, kept from the continue_conversation investigation - still useful to
             # directly verify resume= is now actually working (session_id staying stable, num_turns
             # climbing across successive calls at the same session_dir) rather than trusting it silently.
             logger.info(f"Claude ResultMessage: session_id={message.session_id} num_turns={message.num_turns} is_error={message.is_error} session_dir={session_dir}")
+
+    if compacted and not parts:
+        parts.append(settings.CLAUDE_COMPACTED)
     return parts, session_id
 
 async def _run_query(prompt: str, persona: str | None = None, session_dir: Path | None = None) -> str | None:
@@ -371,5 +378,26 @@ def terminate_session(session_dir: Path) -> None:
         - A no-op if the service isn't running, or nothing under session_dir has a live client.
     """
     destroy_sessions_under(session_dir)
+
+def get_context_usage(session_dir: Path) -> ContextUsageResponse | None:
+    """
+    Reads the current context window usage of the live Claude session anchored to session_dir.
+
+    Args:
+        session_dir (Path):
+            The Call/LLM-scoped leaf directory the session is anchored to.
+
+    Returns:
+        ContextUsageResponse | None:
+            The session's context window usage, or None if it is unavailable.
+
+    Notes:
+        - OAuth access only, since API key access keeps no live session to read from.
+    """
+    if settings.LLM_CLAUDE_ACCESS_TYPE.strip().upper() != "OAUTH":
+        logger.warning("Claude context usage is only available with OAuth access - skipping.")
+        return None
+    else:
+        return context_usage_via_service(session_dir)
 
 # =============================================================================

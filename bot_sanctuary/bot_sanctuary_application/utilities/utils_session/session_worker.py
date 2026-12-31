@@ -13,6 +13,7 @@
 #   - Hands each coalesced batch off to utils_calls/call_dispatch_handler.py for the actual Call pipeline run -
 #     unless it's recognised as a git repository reference, in which case it's handed to
 #     utils_workspace/repository_pull.py instead (§6 Phase 2, CODE_TODO.md).
+#   - Runs a session_compact_request on its own, in order with the session's other messages.
 #
 # Notes       :
 #   - stop() abandons whatever remains queued; shutdown()/retire() both drain it fully before exiting.
@@ -46,7 +47,7 @@ from ..utilities import application_time
 from ..utils_agents.agent_interface import terminate_session
 from ..utils_calls import call_dispatch_handler
 from ..utils_workspace import repository_pull
-from ..utils_redis.database import mark_task_active, mark_task_complete, sweep_orphaned_sessions
+from ..utils_postgres.active_task import mark_task_active, mark_task_complete, sweep_orphaned_sessions
 
 # =============================================================================
 # G L O B A L   V A R I A B L E
@@ -673,8 +674,17 @@ class SessionWorker:
 
         Notes:
             - A full inbox drops the newest arrival and logs it critically, rather than blocking the shared message consumer.
+            - The record is removed again if the inbox is full.
         """
         task_id = data.get("task_id")
+        if task_id:
+            mark_task_active(task_id, self.session_id)
+        else:
+            logger.error(
+                f"Received session-routed message with missing task_id for session_id={self.session_id} - "
+                f"crash-recovery tracking skipped for it."
+            )
+
         try:
             self.inbox.put_nowait(data)
         except queue.Full:
@@ -682,15 +692,10 @@ class SessionWorker:
                 f"Session inbox full (session_id={self.session_id}, max={settings.SESSION_INBOX_MAX_SIZE}) - "
                 f"dropping task_id={task_id}."
             )
+            if task_id:
+                mark_task_complete(task_id)
             return False
         else:
-            if task_id:
-                mark_task_active(task_id, self.session_id)
-            else:
-                logger.error(
-                    f"Queued session-routed message with missing task_id for session_id={self.session_id} - "
-                    f"crash-recovery tracking skipped for it."
-                )
             return True
 
     def stop(self) -> None:
@@ -774,7 +779,7 @@ class SessionWorker:
                     except queue.Empty:
                         break
 
-                self._process_batch(batch)
+                self._process_items(batch)
 
         self._publisher.close()
 
@@ -785,6 +790,30 @@ class SessionWorker:
             logger.info(f"SessionWorker for session_id={self.session_id} finished its last queued task and retired (session_cleared or a global session reset).")
         else:
             logger.info(f"SessionWorker for session_id={self.session_id} stopped.")
+
+    def _process_items(self, items: list[dict]) -> None:
+        """
+        Processes queued messages in order, running each session_compact_request on its own between the coalesced batches around it.
+
+        Args:
+            items (list[dict]):
+                One or more payloads belonging to this session, oldest first.
+
+        Returns:
+            None
+        """
+        batch = []
+        for item in items:
+            if item.get("type") != "session_compact_request":
+                batch.append(item)
+            else:
+                if batch:
+                    self._process_batch(batch)
+                    batch = []
+                call_dispatch_handler.execute_session_compact(self._publisher, self.session_id, item["task_id"], self.session_dir)
+
+        if batch:
+            self._process_batch(batch)
 
     def _process_batch(self, batch: list[dict]) -> None:
         """

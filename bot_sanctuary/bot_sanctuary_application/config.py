@@ -102,6 +102,13 @@ class Settings:
         # own local CALL_NAME constant for now - not brought in here, out of scope for this pass.
         self.CALL_NAME_CHAT                                     = "chat"
 
+        # Returned in place of a reply once Claude has compacted a session, since it sends no text of its own.
+        self.CLAUDE_COMPACTED                                   = "[session compacted]"
+
+        # A session may only be compacted once its context window usage reaches this many tokens.
+        DEFAULT_COMPACT_MIN_TOKENS                              = 100000
+        self.COMPACT_MIN_TOKENS                                 = get_env_int("COMPACT_MIN_TOKENS", DEFAULT_COMPACT_MIN_TOKENS)
+
         # Agent Call Pipeline (see utils_calls/call_dispatch_handler.py)
         # Bounds a single turn's dispatch_queue-driven hop count (each handoff and each corrective retry both
         # consume one hop) - so a misbehaving/looping Call chain can never run indefinitely.
@@ -262,12 +269,6 @@ class Settings:
         DEFAULT_GATEWAY_ALERT_NOTIFY_COOLDOWN_SECONDS           = 86400
         self.GATEWAY_ALERT_NOTIFY_COOLDOWN_SECONDS              = get_env_int("GATEWAY_ALERT_NOTIFY_COOLDOWN_SECONDS", DEFAULT_GATEWAY_ALERT_NOTIFY_COOLDOWN_SECONDS)
 
-        # Redis Retry
-        DEFAULT_REDIS_TASK_MAX_ATTEMPTS                         = 5
-        DEFAULT_REDIS_TASK_RETRY_DELAY                          = 1
-        self.REDIS_TASK_MAX_ATTEMPTS                            = get_env_int("REDIS_TASK_MAX_ATTEMPTS", DEFAULT_REDIS_TASK_MAX_ATTEMPTS)
-        self.REDIS_TASK_RETRY_DELAY                             = get_env_int("REDIS_TASK_RETRY_DELAY", DEFAULT_REDIS_TASK_RETRY_DELAY)
-
         # Session Routing
         DEFAULT_SESSION_INBOX_MAX_SIZE                          = 100
         self.SESSION_INBOX_MAX_SIZE                             = get_env_int("SESSION_INBOX_MAX_SIZE", DEFAULT_SESSION_INBOX_MAX_SIZE)
@@ -364,26 +365,6 @@ class Settings:
         DEFAULT_SESSION_RESET_TIME                              = ""
         self.SESSION_RESET_TIME                                 = get_env_time("SESSION_RESET_TIME", DEFAULT_SESSION_RESET_TIME)
 
-        # Redis Connection
-        DEFAULT_REDIS_HOST                                      = "chatbot-redis"
-        DEFAULT_REDIS_PORT                                      = 6379
-        DEFAULT_REDIS_USERNAME                                  = ""
-        DEFAULT_REDIS_PASSWORD                                  = ""
-        DEFAULT_REDIS_DB                                        = 1
-        DEFAULT_REDIS_SOCKET_CONNECT_TIMEOUT                    = 5
-        DEFAULT_REDIS_SOCKET_TIMEOUT                            = 5
-        DEFAULT_REDIS_SOCKET_KEEPALIVE                          = True
-        DEFAULT_REDIS_HEALTH_CHECK_INTERVAL                     = 30
-        self.REDIS_HOST                                         = os.getenv("REDIS_HOST") or DEFAULT_REDIS_HOST
-        self.REDIS_PORT                                         = get_env_int("REDIS_PORT", DEFAULT_REDIS_PORT)
-        self.REDIS_USERNAME                                     = os.getenv("REDIS_USERNAME") or DEFAULT_REDIS_USERNAME
-        self.REDIS_PASSWORD                                     = os.getenv("REDIS_PASSWORD") or DEFAULT_REDIS_PASSWORD
-        self.REDIS_DB                                           = get_env_int("REDIS_DB", DEFAULT_REDIS_DB, minimum=0)
-        self.REDIS_SOCKET_CONNECT_TIMEOUT                       = get_env_int("REDIS_SOCKET_CONNECT_TIMEOUT", DEFAULT_REDIS_SOCKET_CONNECT_TIMEOUT)
-        self.REDIS_SOCKET_TIMEOUT                               = get_env_int("REDIS_SOCKET_TIMEOUT", DEFAULT_REDIS_SOCKET_TIMEOUT)
-        self.REDIS_SOCKET_KEEPALIVE                             = get_env_bool("REDIS_SOCKET_KEEPALIVE", DEFAULT_REDIS_SOCKET_KEEPALIVE)
-        self.REDIS_HEALTH_CHECK_INTERVAL                        = get_env_int("REDIS_HEALTH_CHECK_INTERVAL", DEFAULT_REDIS_HEALTH_CHECK_INTERVAL)
-
         # Postgres Connection
         DEFAULT_DB_HOST                                         = "chatbot-postgres"
         DEFAULT_DB_PORT                                         = 5432
@@ -397,6 +378,8 @@ class Settings:
         DEFAULT_DB_QUEUE_DRAIN_SECONDS                          = 5
         DEFAULT_DB_CONNECT_TIMEOUT_SECONDS                      = 10
         DEFAULT_DB_CONNECT_RETRY_DELAY_SECONDS                  = 5
+        DEFAULT_DB_QUERY_MAX_ATTEMPTS                           = 3
+        DEFAULT_DB_QUERY_RETRY_DELAY_SECONDS                    = 1
         self.DB_HOST                                            = os.getenv("DB_HOST") or DEFAULT_DB_HOST
         self.DB_PORT                                            = get_env_int("DB_PORT", DEFAULT_DB_PORT)
         self.DB_DATABASE                                        = os.getenv("DB_DATABASE") or DEFAULT_DB_DATABASE
@@ -409,6 +392,8 @@ class Settings:
         self.DB_QUEUE_DRAIN_SECONDS                             = get_env_int("DB_QUEUE_DRAIN_SECONDS", DEFAULT_DB_QUEUE_DRAIN_SECONDS)
         self.DB_CONNECT_TIMEOUT_SECONDS                         = get_env_int("DB_CONNECT_TIMEOUT_SECONDS", DEFAULT_DB_CONNECT_TIMEOUT_SECONDS)
         self.DB_CONNECT_RETRY_DELAY_SECONDS                     = get_env_int("DB_CONNECT_RETRY_DELAY_SECONDS", DEFAULT_DB_CONNECT_RETRY_DELAY_SECONDS)
+        self.DB_QUERY_MAX_ATTEMPTS                              = get_env_int("DB_QUERY_MAX_ATTEMPTS", DEFAULT_DB_QUERY_MAX_ATTEMPTS)
+        self.DB_QUERY_RETRY_DELAY_SECONDS                       = get_env_int("DB_QUERY_RETRY_DELAY_SECONDS", DEFAULT_DB_QUERY_RETRY_DELAY_SECONDS)
 
 def get_env_int(name: str, default: int, minimum: int = 1) -> int:
         """

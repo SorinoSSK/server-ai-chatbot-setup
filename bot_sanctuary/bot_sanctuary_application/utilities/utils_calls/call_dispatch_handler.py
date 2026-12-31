@@ -8,6 +8,7 @@
 #   - dispatch_call() - consumes a session's own dispatch_queue, one hop at a time, until message_dissect() hands back a final tool message.
 #   - message_dissect() - the single place deciding whether a Call's result is a call pass (handoff), a valid tool call, or needs a corrective retry - and queues whichever applies.
 #   - execute_dispatch_call() - seeds dispatch_queue with the turn's entry hop, runs dispatch_call(), and publishes its outcome via utils_agents/agent_tools.py, on the caller's own thread/publisher.
+#   - execute_session_compact() - summarises a session outside the Call pipeline, and tells the user whether it worked.
 #
 # Notes       :
 #   - Entry point is always "chat" - every hop is expressed as one {"target_call", "prompt", "coding_allowed"} item on dispatch_queue.
@@ -35,7 +36,8 @@ from typing import TYPE_CHECKING
 from ...config import settings
 from . import call_router
 from ..utils_agents import agent_tools
-from ..utils_redis.database import mark_task_complete
+from ..utils_agents.agent_interface import check_compact_allowable, compact_session
+from ..utils_postgres.active_task import mark_task_complete
 
 if TYPE_CHECKING:
     from ..utils_queue.queue import RabbitMQPublisher
@@ -219,6 +221,57 @@ def execute_dispatch_call(publisher: "RabbitMQPublisher", session_id: str, task_
             else:
                 mark_task_complete(task_id)
                 logger.info(f"session_id={session_id}: closed task_id={task_id} after publishing its reply.")
+
+def execute_session_compact(publisher: "RabbitMQPublisher", session_id: str, task_id: str, session_dir: Path) -> None:
+    """
+    Summarises a session's own chat, then publishes a fixed reply and closes task_id.
+
+    Args:
+        publisher (RabbitMQPublisher):
+            The calling thread's own publisher - never shared across threads.
+
+        session_id (str)
+
+        task_id (str):
+            The task_id the session_compact_request arrived on.
+
+        session_dir (Path):
+            The calling SessionWorker's own on-disk session root directory.
+
+    Returns:
+        None
+
+    Notes:
+        - A session that check_compact_allowable() rejects is left as it is and reported to the user as done.
+        - Bypasses the Call pipeline, so no tool instructions are added to the command and its result is never sent back to the LLM for correction.
+    """
+    call_session_dir = session_dir / settings.CALL_NAME_CHAT / settings.LLM_CHAT_TYPE
+    try:
+        if not check_compact_allowable(settings.LLM_CHAT_TYPE, call_session_dir):
+            logger.info(f"session_id={session_id}: skipped compaction for task_id={task_id} - below COMPACT_MIN_TOKENS={settings.COMPACT_MIN_TOKENS}, or its usage is unavailable.")
+            succeeded = True
+        else:
+            succeeded = asyncio.run(compact_session(settings.LLM_CHAT_TYPE, call_session_dir))
+    except Exception:
+        logger.exception(f"session_id={session_id}: compaction raised unexpectedly for task_id={task_id}.")
+        succeeded = False
+
+    bot_name = settings.TELEGRAM_BOT_NAME or "The bot"
+    if succeeded:
+        text = f"{bot_name} has gathered some thoughts. Let's carry on!"
+    else:
+        text = f"{bot_name} couldn't gather any thoughts just now. Let's carry on as before."
+
+    tool_error = agent_tools.execute_tool(publisher, task_id, session_id, {"type": "text", "text": text})
+    if tool_error is not None:
+        logger.error(f"session_id={session_id}: failed to publish the compaction reply for task_id={task_id} - {tool_error}")
+
+    completed_error = agent_tools.execute_completed(publisher, task_id, session_id)
+    if completed_error is not None:
+        logger.error(f"session_id={session_id}: failed to close task_id={task_id} after compaction - {completed_error}. task_id remains open until a future session reset.")
+    else:
+        mark_task_complete(task_id)
+        logger.info(f"session_id={session_id}: closed task_id={task_id} after its compaction request (succeeded={succeeded}).")
 
 def message_dissect(dispatch_queue: "queue.Queue", target_call: str, result: dict | str, coding_allowed: bool) -> dict | None:
     """

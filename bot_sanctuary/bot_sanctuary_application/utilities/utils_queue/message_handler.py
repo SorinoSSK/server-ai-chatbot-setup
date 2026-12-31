@@ -6,9 +6,10 @@
 #
 # Features    :
 #   - Message type resolution and routing for every message consumed from RabbitMQ.
-#   - Systemic gateway_alert/gateway_recover notification handling, throttled and Redis-backed.
+#   - Systemic gateway_alert/gateway_recover notification handling, throttled and PostgreSQL-backed.
 #   - Session-scoped message routing and session teardown handling.
 #   - Admin-triggered session_clear_request routing - accept/reject decision delegated to utils_session/session_worker.py::handle_session_clear_request().
+#   - session_compact_request routing to the requesting session's own worker.
 #
 # Notes       :
 #   - A malformed payload is logged and dropped rather than requeued forever.
@@ -22,7 +23,7 @@ import logging
 
 from ...config import settings
 from ..utils_smtp.smtp_handler import send_mail
-from ..utils_redis.database import (
+from ..utils_postgres.alert_throttle import (
     record_gateway_alert_occurrence,
     should_notify_gateway_alert,
     mark_gateway_alert_notified,
@@ -200,6 +201,26 @@ def _dispatch_to_session(data: dict) -> None:
         if not get_or_create_session_worker(session_id).submit(data):
             raise RuntimeError(f"Session inbox full for session_id={session_id} (task_id={data.get('task_id')}) - not yet acked, eligible for redelivery.")
 
+def _handle_session_compact_request(data: dict) -> None:
+    """
+    Handles an inbound session_compact_request - a user's request to summarise their own session.
+
+    Args:
+        data (dict):
+            Decoded session_compact_request payload.
+
+    Returns:
+        None
+
+    Notes:
+        - A missing/empty task_id is a malformed message and is logged and dropped rather than passed on.
+        - Runs on the session's own worker, so it waits for that session's current turn and never blocks other sessions.
+    """
+    if not data.get("task_id"):
+        logger.error(f"Received session_compact_request with missing task_id. Message dropped: {data}")
+    else:
+        _dispatch_to_session(data)
+
 def process_message(payload: str) -> None:
     """
     Handle a single message consumed from RabbitMQ.
@@ -231,6 +252,8 @@ def process_message(payload: str) -> None:
             _handle_gateway_alert(data)
         elif message_type == "gateway_recover":
             _handle_gateway_recover(data)
+        elif message_type == "session_compact_request":
+            _handle_session_compact_request(data)
         elif message_type == "session_cleared":
             _handle_session_cleared(data)
         elif message_type == "session_clear_request":

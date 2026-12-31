@@ -719,7 +719,7 @@ def poll_updates() -> None:
 
     Notes:
         - stop_polling() may take up to TELEGRAM_POLL_TIMEOUT + TELEGRAM_CLIENT_TIMEOUT to take effect if a request is in flight.
-        - Requires PostgreSQL and Redis to be initialised.
+        - Requires PostgreSQL to be initialised.
     """
     api_url = f"{settings.TELEGRAM_API_BASE_URL}/bot{settings.TELEGRAM_BOT_TOKEN}/getUpdates"
     offset = None

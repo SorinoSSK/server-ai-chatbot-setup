@@ -20,7 +20,7 @@ import logging
 import threading
 
 from ...config import settings
-from ..utils_redis.database import get_tier2_alert_armed, set_tier2_alert_armed
+from ..utils_postgres.persistent import get_tier2_alert_armed, set_tier2_alert_armed
 
 # =============================================================================
 # G L O B A L   V A R I A B L E
@@ -35,7 +35,7 @@ _alert_armed = True
 
 def load_tier2_alert_state() -> None:
     """
-    Loads Tier 2's armed/disarmed flag from Redis at startup, so an incident left outstanding by a prior run isn't silently forgotten.
+    Loads Tier 2's armed/disarmed flag from PostgreSQL at startup, so an incident left outstanding by a prior run isn't silently forgotten.
 
     Args:
         None
@@ -43,8 +43,12 @@ def load_tier2_alert_state() -> None:
     Returns:
         None
 
+    Raises:
+        OperationalError:
+            If PostgreSQL cannot be reached.
+
     Notes:
-        - Intended to be called once during initialise_application(), after Redis is initialised and before any send can run - see utilities/initialise.py.
+        - Intended to be called once during initialise_application(), after the tables are created - see utilities/initialise.py.
         - _consecutive_failures is deliberately NOT restored here - it resets to 0 on every restart by design (see module Notes) - only the armed/disarmed flag (whether an incident is currently outstanding) is restart-persistent. Closes CCR-019 (CODE_NON_COMPLIANCE.md).
     """
     global _alert_armed
@@ -53,9 +57,28 @@ def load_tier2_alert_state() -> None:
         _alert_armed = get_tier2_alert_armed()
 
     if _alert_armed:
-        logger.info("Tier 2 alert state loaded from Redis: armed (no incident outstanding).")
+        logger.info("Tier 2 alert state loaded from PostgreSQL: armed (no incident outstanding).")
     else:
-        logger.warning("Tier 2 alert state loaded from Redis: disarmed - an incident was left outstanding by a prior run. The next successful send will push a gateway_recover.")
+        logger.warning("Tier 2 alert state loaded from PostgreSQL: disarmed - an incident was left outstanding by a prior run. The next successful send will push a gateway_recover.")
+
+def _save_tier2_alert_state(armed: bool) -> None:
+    """
+    Saves Tier 2's armed/disarmed flag to PostgreSQL.
+
+    Args:
+        armed (bool):
+            True if no alert is outstanding; False once a gateway_alert has been raised.
+
+    Returns:
+        None
+
+    Notes:
+        - Never raises - a failed save is logged, so the gateway_alert or gateway_recover is still sent.
+    """
+    try:
+        set_tier2_alert_armed(armed)
+    except Exception:
+        logger.exception(f"Failed to save the Tier 2 alert state (armed={armed}) to PostgreSQL. A restart will load the previous state.")
 
 def push_tier1_delivery_failed(task_id: str, session_id: str, attempted_type: str, status_code: int | None, reason: str) -> bool:
     """
@@ -125,7 +148,7 @@ def record_send_success(status_code: int | None = None) -> None:
         _alert_armed = True
 
         if was_alerted:
-            set_tier2_alert_armed(True)
+            _save_tier2_alert_state(True)
             logger.info(f"Telegram delivery recovered after a prior Tier 2 alert - status_code={status_code}.")
             _push_tier2_gateway_recover(status_code)
 
@@ -161,7 +184,7 @@ def record_send_failure(reason: str, status_code: int | None = None) -> None:
                 _alert_armed = False
 
         if should_fire:
-            set_tier2_alert_armed(False)
+            _save_tier2_alert_state(False)
             _push_tier2_gateway_alert(reason, status_code)
 
 def _push_tier2_gateway_alert(reason: str, status_code: int | None) -> bool:

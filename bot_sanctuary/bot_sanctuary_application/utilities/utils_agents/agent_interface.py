@@ -6,6 +6,9 @@
 #
 # Features    :
 #   - query_llm() - sends a prompt to an explicitly-named provider, via that provider's configured access method/credential.
+#   - compact_session() - summarises a live session, for Claude only.
+#   - get_context_usage() - reads a live session's current context window usage, for Claude only.
+#   - check_compact_allowable() - checks whether a live session is large enough to be compacted.
 #   - load_persona() - loads a provider/Call-specific persona file, if one has been written.
 #   - test_llm_tokens() - one-off startup smoke test, run once per provider with a configured credential.
 #   - initialise_llm_services()/terminate_llm_services() - provider-agnostic lifecycle for whichever LLM providers have their own always-on service to start/stop (today, only Claude's claude_session_service.py, via claude_interface.py's own initialise_claude()/terminate_claude()).
@@ -133,6 +136,82 @@ async def query_llm(llm_type: str, prompt: str, persona: str | None = None, sess
         else:
             logger.warning(f"llm_type={llm_type!r} has an invalid access type ({access_type!r} - expected 'API' or 'OAUTH') - skipping query.")
             return None
+
+async def compact_session(llm_type: str, session_dir: Path) -> bool:
+    """
+    Summarises the live session anchored to session_dir, if the given provider is Claude.
+
+    Args:
+        llm_type (str):
+            Which provider the session belongs to - one of settings.KNOWN_LLM_TYPES.
+
+        session_dir (Path):
+            The Call/LLM-scoped leaf directory the session is anchored to.
+
+    Returns:
+        bool:
+            True if the session was compacted; otherwise False.
+
+    Notes:
+        - "/compact" is sent on its own, because any text after it is read as instructions for the summary.
+    """
+    if llm_type != settings.LLM_TYPE_CLAUDE:
+        logger.warning(f"llm_type={llm_type!r} does not support compaction - skipping.")
+        return False
+    else:
+        session_dir.mkdir(parents=True, exist_ok=True)
+        reply = await query_llm(llm_type, "/compact", session_dir=session_dir)
+        if reply == settings.CLAUDE_COMPACTED:
+            logger.info(f"Compacted the Claude session at session_dir={session_dir}.")
+            return True
+        else:
+            logger.warning(f"Claude did not compact the session at session_dir={session_dir}: {reply!r}")
+            return False
+
+def get_context_usage(llm_type: str, session_dir: Path) -> dict | None:
+    """
+    Reads the current context window usage of the live session anchored to session_dir, if the given provider is Claude.
+
+    Args:
+        llm_type (str):
+            Which provider the session belongs to - one of settings.KNOWN_LLM_TYPES.
+
+        session_dir (Path):
+            The Call/LLM-scoped leaf directory the session is anchored to.
+
+    Returns:
+        dict | None:
+            The session's context window usage, including "totalTokens", "maxTokens" and "percentage", or None if it is unavailable.
+
+    Notes:
+        - Sends no message to the provider and never creates a session.
+    """
+    if llm_type != settings.LLM_TYPE_CLAUDE:
+        logger.warning(f"llm_type={llm_type!r} does not support reading context usage - skipping.")
+        return None
+    else:
+        return claude_interface.get_context_usage(session_dir)
+
+def check_compact_allowable(llm_type: str, session_dir: Path) -> bool:
+    """
+    Checks whether the live session anchored to session_dir is large enough to be compacted.
+
+    Args:
+        llm_type (str):
+            Which provider the session belongs to - one of settings.KNOWN_LLM_TYPES.
+
+        session_dir (Path):
+            The Call/LLM-scoped leaf directory the session is anchored to.
+
+    Returns:
+        bool:
+            True if the session's context window usage is at least settings.COMPACT_MIN_TOKENS; otherwise False, including when the usage is unavailable.
+    """
+    usage = get_context_usage(llm_type, session_dir)
+    if usage is None:
+        return False
+    else:
+        return usage["totalTokens"] >= settings.COMPACT_MIN_TOKENS
 
 async def _send_llm_test_prompt(llm_type: str) -> None:
     """

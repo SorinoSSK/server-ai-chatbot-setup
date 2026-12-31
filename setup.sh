@@ -140,11 +140,6 @@ build_all_dev_images()
     build_bot_sanctuary_dev_image
 }
 
-create_redis_data_path()
-{
-    mkdir -p "${CHATBOT_REDIS_DATA_PATH}"
-}
-
 # Creates a directory and any missing parents, owned by the user who ran the script, including through sudo.
 create_user_directory()
 {
@@ -181,7 +176,6 @@ run_dev()
     create_application_data_path
     tg_dev_remove_docker
     bs_dev_remove_docker
-    create_redis_data_path
     docker compose -f compose.dev.yml up -d
 }
 

@@ -30,7 +30,6 @@ sequenceDiagram
     participant Init as initialise.py
     participant MQ as RabbitMQ
     participant Postgres as PostgreSQL
-    participant Redis as Redis
     participant ErrorMod as error_handling.py
     participant Draft as image_draft_handler
     participant Poll as poll_response_handler
@@ -43,9 +42,8 @@ sequenceDiagram
     Main->>Init: initialise_application()
     Init->>MQ: initialise_rabbitmq_connection() (publish + consume)
     Init->>MQ: start_queue_consumer() (background thread)
-    Init->>Redis: initialise_redis_connection()
     Init->>ErrorMod: load_tier2_alert_state()
-    Note over ErrorMod,Redis: see §10.6 - restores Tier 2's armed/disarmed flag so a restart doesn't orphan a pending gateway_recover
+    Note over Postgres,ErrorMod: see §10.6 - restores Tier 2's armed/disarmed flag so a restart doesn't orphan a pending gateway_recover
     Init->>Draft: close_orphaned_drafts()
     Note over Draft,Postgres: see §4.9 for detail
     Init->>Poll: close_orphaned_polls()
@@ -69,7 +67,7 @@ sequenceDiagram
     participant Gateway as gateway_inbound
     participant Session as session_reset_handler
     participant MQ as RabbitMQ
-    participant Redis as Redis
+    participant Postgres as PostgreSQL
 
     OS->>ShutdownEvt: SIGINT / SIGTERM
     ShutdownEvt->>Main: handle_signal() raises ShutdownRequested (first signal only)
@@ -81,7 +79,7 @@ sequenceDiagram
     Term->>Session: stop_task_reset()
     Term->>MQ: stop_queue_consumer() (waits up to Q_CONSUMER_STOP_TIMEOUT)
     Term->>MQ: close_rabbitmq_connection()
-    Term->>Redis: close_redis_connection()
+    Term->>Postgres: close_postgres_connection()
     Note over Gateway,Session: these threads are not joined - they exit on their own next wake-up
 ```
 
@@ -953,7 +951,7 @@ sequenceDiagram
     participant SendFn as gateway_outbound.send_*()
     participant TG as Telegram Bot API
     participant ErrorMod as error_handling.py
-    participant Redis as Redis
+    participant Postgres as PostgreSQL
     participant MQ as RabbitMQ
 
     SendFn->>TG: POST (any Telegram Bot API call)
@@ -962,7 +960,7 @@ sequenceDiagram
         SendFn->>ErrorMod: record_send_success(status_code)
         ErrorMod->>ErrorMod: consecutive_failures = 0; re-arm alert
         alt was disarmed (prior alert active)
-            ErrorMod->>Redis: set_tier2_alert_armed(True)
+            ErrorMod->>Postgres: set_tier2_alert_armed(True)
             ErrorMod->>MQ: push {type: gateway_recover, tier: 2, reason: "recovered", status_code}
         else was already armed (no prior alert)
             ErrorMod->>ErrorMod: no-op (ordinary success, nothing to report)
@@ -972,7 +970,7 @@ sequenceDiagram
         SendFn->>ErrorMod: record_send_failure("unauthorized"/"not_found", status_code)
         alt alert currently armed
             ErrorMod->>ErrorMod: disarm alert
-            ErrorMod->>Redis: set_tier2_alert_armed(False)
+            ErrorMod->>Postgres: set_tier2_alert_armed(False)
             ErrorMod->>MQ: push {type: gateway_alert, tier: 2} (fires immediately)
         else already disarmed (prior incident still active)
             ErrorMod->>ErrorMod: no-op
@@ -983,7 +981,7 @@ sequenceDiagram
         ErrorMod->>ErrorMod: consecutive_failures += 1
         alt consecutive_failures >= GATEWAY_ALERT_FAILURE_THRESHOLD and armed
             ErrorMod->>ErrorMod: disarm alert
-            ErrorMod->>Redis: set_tier2_alert_armed(False)
+            ErrorMod->>Postgres: set_tier2_alert_armed(False)
             ErrorMod->>MQ: push {type: gateway_alert, tier: 2}
         else below threshold or already disarmed
             ErrorMod->>ErrorMod: no-op
@@ -993,6 +991,7 @@ sequenceDiagram
         SendFn->>SendFn: return {error: True, status_code, reason}
         Note over SendFn: caller reports this as Tier 1 - see 10.5 below
     end
+    Note over ErrorMod,Postgres: a failed save is logged and the push still happens
 ```
 
 ### 10.5 Tier 1 (per-task) delivery-failure push
@@ -1017,14 +1016,18 @@ sequenceDiagram
 sequenceDiagram
     participant Init as initialise_application()
     participant ErrorMod as error_handling.py
-    participant Redis
+    participant Postgres as PostgreSQL
 
-    Init->>ErrorMod: load_tier2_alert_state()
-    ErrorMod->>Redis: get_tier2_alert_armed()
-    alt key missing / read fails
-        Redis-->>ErrorMod: default True (armed)
-    else key present
-        Redis-->>ErrorMod: True | False
+    loop until the read succeeds
+        Init->>ErrorMod: load_tier2_alert_state()
+        ErrorMod->>Postgres: get_tier2_alert_armed()
+        alt PostgreSQL unreachable
+            Postgres-->>ErrorMod: OperationalError
+            ErrorMod-->>Init: OperationalError
+            Init->>Init: log warning, wait DB_CONNECT_RETRY_DELAY_SECONDS, repeat the step
+        else success
+            Postgres-->>ErrorMod: True | False
+        end
     end
     ErrorMod->>ErrorMod: _alert_armed = <loaded value>
     Note over ErrorMod: consecutive_failures is NOT restored - always starts at 0, by design (see §10.1-10.4 module Notes)
@@ -1087,27 +1090,26 @@ sequenceDiagram
     end
 ```
 
-### 11.3 Redis read/write retry (alert state only)
+### 11.3 PostgreSQL query retry
 
 ```mermaid
 sequenceDiagram
-    participant Caller as utils_redis/database.py (_redis_read / _redis_write)
-    participant Redis
+    participant Caller as utils_postgres function (retry_on_connection_error)
+    participant Postgres as PostgreSQL
 
-    loop attempt 1..REDIS_TASK_MAX_ATTEMPTS
-        Caller->>Redis: GET / SET key
-        alt transient exception raised
-            Redis-->>Caller: Exception
-            Caller->>Caller: log warning, sleep(REDIS_TASK_RETRY_DELAY), retry
-        else key missing (no exception)
-            Redis-->>Caller: nil
-            Caller->>Caller: return None (NOT retried)
+    loop attempt 1..DB_QUERY_MAX_ATTEMPTS
+        Caller->>Postgres: run the query in one transaction
+        alt connection-level failure
+            Postgres-->>Caller: OperationalError / InterfaceError
+            Caller->>Caller: log warning, sleep(DB_QUERY_RETRY_DELAY_SECONDS), retry
+        else queue refuses the request, or any other error
+            Caller->>Caller: raise at once (NOT retried)
         else success
-            Redis-->>Caller: value
-            Caller->>Caller: return value
+            Postgres-->>Caller: result
+            Caller->>Caller: return result
         end
     end
-    Caller->>Caller: attempts exhausted -> log exception, return None/False
+    Caller->>Caller: attempts exhausted -> raise OperationalError
 ```
 
 ---

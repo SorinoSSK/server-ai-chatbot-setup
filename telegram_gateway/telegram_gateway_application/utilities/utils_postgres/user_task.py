@@ -45,7 +45,7 @@ def insert_task(session_id: str) -> str | None:
 
     Notes:
         - Every call creates a new task.
-        - The task expires after settings.REDIS_TASK_MAPPING_TTL_SECONDS.
+        - The task expires after settings.TASK_MAPPING_TTL_SECONDS.
     """
     with request_postgres_connection() as conn:
         with conn.cursor() as cur:
@@ -58,7 +58,7 @@ def insert_task(session_id: str) -> str | None:
                     INSERT INTO gateway_tasks (session_id, expires_at)
                     VALUES (%s, NOW() + %s * INTERVAL '1 second')
                     RETURNING task_id
-                """, (session_id, settings.REDIS_TASK_MAPPING_TTL_SECONDS))
+                """, (session_id, settings.TASK_MAPPING_TTL_SECONDS))
                 (db_task_id,) = cur.fetchone()
                 return db_task_id
 

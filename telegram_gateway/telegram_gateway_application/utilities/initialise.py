@@ -7,8 +7,7 @@
 # Features    :
 #   - PostgreSQL connection pool initialisation.
 #   - RabbitMQ queue initialisation.
-#   - Redis connection initialisation.
-#   - Loads Tier 2's armed/disarmed alert state from Redis, so a gateway_alert left outstanding by a prior run still receives its paired gateway_recover (see CCR-019, CODE_NON_COMPLIANCE.md).
+#   - Loads Tier 2's armed/disarmed alert state from PostgreSQL, so a gateway_alert left outstanding by a prior run still receives its paired gateway_recover (see CCR-019, CODE_NON_COMPLIANCE.md).
 #   - Closes out drafts and polls orphaned by a previous run before polling resumes.
 #   - Resyncs any deferred session_reset that became resolvable while the gateway was down, and starts the periodic backstop that force-applies one that's been pending too long regardless.
 #   - Starts the periodic clean-up of expired tasks, drafts and polls.
@@ -39,7 +38,6 @@ from .utils_queue.queue import (
     stop_queue_consumer,
     close_rabbitmq_connection
 )
-from .utils_redis.database import initialise_redis_connection, close_redis_connection
 from .utils_queue.error_handling import load_tier2_alert_state
 from .utils_telegram.gateway_inbound import poll_updates, stop_polling
 from .utils_telegram.utilities.image_draft_handler import close_orphaned_drafts
@@ -108,7 +106,7 @@ def initialise_application(shutdown_event: ShutdownSignal) -> bool:
     Notes:
         - A connection lost after the first successful connection is retried from the step that failed - see _run_startup_steps().
         - An unexpected error is logged as critical and triggers a graceful shutdown.
-        - initialise_postgres_connection() and initialise_rabbitmq_connection() each block, retrying indefinitely, until connected or shutdown is requested. initialise_redis_connection() does so only while REDIS_FORCE_INFINITE_RETRY is enabled. See their own docstrings.
+        - initialise_postgres_connection() and initialise_rabbitmq_connection() each block, retrying indefinitely, until connected or shutdown is requested. See their own docstrings.
     """
 
     try:
@@ -119,7 +117,6 @@ def initialise_application(shutdown_event: ShutdownSignal) -> bool:
         elif not _run_startup_steps([
             initialise_database,
             start_queue_consumer,
-            initialise_redis_connection,
             load_tier2_alert_state,
             close_orphaned_drafts,
             close_orphaned_polls,
@@ -141,7 +138,7 @@ def initialise_application(shutdown_event: ShutdownSignal) -> bool:
 
 def terminate_application() -> None:
     """
-    Stops Telegram polling, the pending-reset ceiling sweep, the expired task, draft and poll clean-up, and the RabbitMQ consumer, then closes the RabbitMQ/Redis/PostgreSQL connections.
+    Stops Telegram polling, the pending-reset ceiling sweep, the expired task, draft and poll clean-up, and the RabbitMQ consumer, then closes the RabbitMQ/PostgreSQL connections.
 
     Args:
         None
@@ -154,7 +151,6 @@ def terminate_application() -> None:
     stop_task_reset()
     stop_queue_consumer()
     close_rabbitmq_connection()
-    close_redis_connection()
     close_postgres_connection()
     logger.info("Telegram Gateway application terminated.")
 

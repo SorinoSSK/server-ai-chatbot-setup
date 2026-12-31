@@ -12,8 +12,7 @@ Python application root is located at `bot_sanctuary/bot_sanctuary_application`.
 - Depends on RabbitMQ for internal messaging.
 - Four LLM providers are wired, each with its own credential pair: `claude` (Claude Agent SDK), `codex`/`deepseek`/`qwen` (direct REST call to each provider's own OpenAI-compatible endpoint). More than one can be configured at once. `claude` supports OAuth login via its own CLI, installed natively in the image; `codex`/`deepseek`/`qwen` are API-key-only - Codex's own OAuth path is not developed, see `CODE_TODO.md`.
 - Optionally depends on an SMTP relay for `gateway_alert` alerting - inert until configured.
-- Depends on PostgreSQL at startup - no state is stored in it yet.
-- Optionally depends on Redis for a durable, once-per-day throttle on `gateway_alert` notifications, and for crash-recovery task tracking - not a hard startup dependency.
+- Depends on PostgreSQL for a durable, once-per-day throttle on `gateway_alert` notifications, and for crash-recovery task tracking. It must be reachable at startup, but an outage while running does not stop replies.
 
 ### Project Structure
 
@@ -26,8 +25,7 @@ Python application root is located at `bot_sanctuary/bot_sanctuary_application`.
 - `utilities/utils_calls/` - the multi-agent "Call" model (Chat/Architect/Coder/Review/Documentation) and its handoff router.
 - `utilities/utils_queue/` - RabbitMQ connection lifecycle and inbound message dispatch.
 - `utilities/utils_smtp/` - SMTP send/test capability for alerting.
-- `utilities/utils_postgres/` - PostgreSQL connection pool lifecycle, and the queue for a full pool. Always use `request_postgres_connection()` in a `with` block.
-- `utilities/utils_redis/` - `gateway_alert` notification throttle and crash-recovery active-task tracking.
+- `utilities/utils_postgres/` - PostgreSQL connection pool lifecycle, table creation, and the queue for a full pool. `active_task.py` holds the crash-recovery task records and `alert_throttle.py` the `gateway_alert` notification throttle. Always use `request_postgres_connection()` in a `with` block.
 - `utilities/utils_session/` - the per-session worker registry (`SessionWorker`).
 - `libraries/` - per-provider, per-Call persona files.
 - `data/logs/` - runtime log output.
@@ -38,7 +36,7 @@ Python application root is located at `bot_sanctuary/bot_sanctuary_application`.
 
 1. Ensure `DATA_DIR`/`SESSION_DIR` exist and configure logging.
 2. Register `SIGINT`/`SIGTERM` handlers.
-3. `initialise_application()` first clears every leftover on-disk session directory (and any live LLM session anchored to one) unconditionally - see `utils_session/session_worker.py::clear_all_session_directories()` - then starts every LLM provider's own always-on service, if it has one (today, only Claude's `claude_session_service.py`, and only if Claude is configured for OAuth access - see `utils_agents/agent_interface.py::initialise_llm_services()`), runs a startup LLM credential smoke test, opens the PostgreSQL connection pool and then the RabbitMQ consume connection (each retrying indefinitely until reachable), publishes an unconditional `bot_started` event (`{"type": "bot_started"}`, no other fields - fired on every startup regardless of cause, crash or routine redeploy alike, so `telegram_gateway` can resolve any session_reset it's still holding for this application), runs the crash-recovery sweep, starts the optional daily timed session reset schedule (`SESSION_RESET_TIME`, if configured - see "Session Reset" under Environment Variables below), then starts the background consumer thread.
+3. `initialise_application()` first clears every leftover on-disk session directory (and any live LLM session anchored to one) unconditionally - see `utils_session/session_worker.py::clear_all_session_directories()` - then starts every LLM provider's own always-on service, if it has one (today, only Claude's `claude_session_service.py`, and only if Claude is configured for OAuth access - see `utils_agents/agent_interface.py::initialise_llm_services()`), runs a startup LLM credential smoke test, opens the PostgreSQL connection pool and then the RabbitMQ consume connection (each retrying indefinitely until reachable), creates any missing PostgreSQL table, publishes an unconditional `bot_started` event (`{"type": "bot_started"}`, no other fields - fired on every startup regardless of cause, crash or routine redeploy alike, so `telegram_gateway` can resolve any session_reset it's still holding for this application), runs the crash-recovery sweep, starts the optional daily timed session reset schedule (`SESSION_RESET_TIME`, if configured - see "Session Reset" under Environment Variables below), then starts the background consumer thread.
 4. The main thread blocks until a shutdown signal is received.
 
 If PostgreSQL or RabbitMQ is lost after the first connection but before startup finishes, the step that failed is retried without a limit, and completed steps are not repeated.
@@ -49,7 +47,7 @@ An unexpected error during startup is logged as critical with its traceback, the
 
 The RabbitMQ consumer loop consumes from `Q_CHANNEL_IN` and routes each message by its effective type:
 
-- `gateway_alert` - logged critically, counted in Redis, and notified by email (throttled).
+- `gateway_alert` - logged critically, counted in PostgreSQL, and notified by email (throttled).
 - `gateway_recover` - logged, clears the `gateway_alert` throttle.
 - `session_cleared` - signals the corresponding `SessionWorker` to finish any in-flight turn and retire (removing itself from the registry, clearing its on-disk directory, and terminating any live LLM session anchored to it), or clears directly if no worker is currently active.
 - `session_clear_request` - the admin-triggered request for a global session reset, accepted or rejected depending on whether a reset sweep is already in progress - see "Global Session Reset" below.
@@ -59,7 +57,7 @@ A message is acked once successfully registered with its `SessionWorker`, not on
 
 Each `SessionWorker` is a long-lived, per-`session_id` thread with its own inbox and its own RabbitMQ publish connection. It coalesces whatever is already queued into one combined turn rather than firing one turn per message, closing out every task_id in a batch except the last immediately. The last task_id's combined text is then run through `utils_calls/turn_handler.py::run_turn()` (Chat Call only, no handoff yet) and the outcome published via `utils_agents/agent_tools.py::execute_tool()` - a reply as `text` followed by `completed`, a pipeline failure as `error`, and a reply that itself fails validation/publish falling back to `error` too, so a task_id is never left silently open.
 
-Crash recovery: every accepted `task_id` is durably recorded in Redis and cleared once resolved - including the final task_id of a coalesced batch now that the pipeline above actually closes it out. At startup, before the consumer starts, any still-recorded tasks are grouped by session and a `session_reset` is requested per session.
+Crash recovery: every accepted `task_id` is durably recorded in PostgreSQL before it enters the worker's inbox, and cleared once resolved - including the final task_id of a coalesced batch now that the pipeline above actually closes it out. At startup, before the consumer starts, any still-recorded tasks are grouped by session and a `session_reset` is requested per session.
 
 #### Global Session Reset
 
@@ -78,8 +76,7 @@ On the first `SIGINT`/`SIGTERM`, the signal handler raises `ShutdownRequested` o
 3. Signal every active `SessionWorker` to finish its queued work, and wait for each (bounded by `SESSION_SHUTDOWN_TIMEOUT_SECONDS`).
 4. Stop every LLM provider's own always-on service, if it was started - deliberately after every `SessionWorker` has finished, since a worker's last turn may still be mid-call against it.
 5. Close the RabbitMQ connection.
-6. Close the Redis connection, if it was ever opened.
-7. Give current PostgreSQL requests up to `DB_QUEUE_DRAIN_SECONDS` to finish, clears the queue, then closes the connection pool.
+6. Give current PostgreSQL requests up to `DB_QUEUE_DRAIN_SECONDS` to finish, clears the queue, then closes the connection pool.
 
 ## Getting Started
 
@@ -143,8 +140,9 @@ Exits `0` on success, `1` on failure - check the container logs either way for d
 - Startup PostgreSQL and RabbitMQ connections retry indefinitely rather than crash-exiting, since the container may start before either is ready. A shutdown request ends the wait.
 - Each `SessionWorker` owns its own RabbitMQ publish connection rather than sharing one, since a pika connection/channel is not thread-safe.
 - SMTP credentials are never logged in full, only whether a value is set.
-- Redis uses a separate ACL user from `telegram_gateway`, scoped to this application's own keys.
-- The `gateway_alert` throttle fails open on a Redis outage, favouring alert availability over perfect throttling.
+- PostgreSQL's database and login are shared with `telegram_gateway`, but each application creates and uses only its own tables (`sanctuary_*` here).
+- The `gateway_alert` throttle fails open on a PostgreSQL outage, favouring alert availability over perfect throttling.
+- A failed PostgreSQL call is retried, then logged and never raised, so an outage does not interrupt a reply.
 - `SessionWorker` has three stop paths: `stop()` abandons queued work immediately (currently unused, kept as a documented primitive), `shutdown()` drains it fully with no further action (used at application shutdown), and `retire()` drains it fully - including anything already in progress - and then permanently removes the session, clears its on-disk directory, and terminates any live LLM session anchored to it (used both by a global session reset and by a per-chat `session_cleared` confirmation).
 - Every on-disk session directory is also cleared unconditionally on every `bot_sanctuary` startup (`clear_all_session_directories()`, the first step of `initialise_application()`), not only on an explicit reset.
 - A session's on-disk directory is laid out `SESSION_DIR/<session_id>/<call_type>/<llm_type>` (e.g. `.../chat/claude`) - a stable root per `session_id`, with one leaf subdirectory per Call/LLM-provider combination actually used for it, rather than a single directory per session. This is what lets two different Calls (or the same LLM reused by two different Calls) each keep their own isolated Claude working-directory/session anchor for the same `session_id`, once handoff between Calls is wired (see `CODE_TODO.md`).
@@ -239,7 +237,7 @@ Exits `0` on success, `1` on failure - check the container logs either way for d
 
 | Variable | Purpose |
 |---------|---------|
-| GATEWAY_ALERT_NOTIFY_COOLDOWN_SECONDS | Minimum time between notification emails, and the Redis TTL fallback (default 86400). |
+| GATEWAY_ALERT_NOTIFY_COOLDOWN_SECONDS | Minimum time between notification emails, and the length of the window alerts are counted in (default 86400). |
 
 #### Session Routing
 
@@ -267,18 +265,6 @@ Exits `0` on success, `1` on failure - check the container logs either way for d
 |---------|---------|
 | SESSION_RESET_TIME | Optional daily wall-clock time (e.g. `13:00` or `1:00pm`) at which this application fires a global session reset itself, on its own schedule - publishing `session_reset` (`task_id: null`) directly, the same as an accepted `session_clear_request` but with no requesting task to echo back. Empty (default) means no timed reset - `telegram_gateway` has no authority to trigger one on a schedule; only this timer or an admin command (via `session_clear_request`) ever starts one. Accepts a 24-hour value with no am/pm suffix, or a 12-hour value with one; `12:00am` and `12:00pm` are both read as noon - see `config.py::get_env_time()`. Interpreted as a wall-clock time in `TZ` (above), not the container's raw local time. |
 
-#### Redis Connection
-
-| Variable | Purpose |
-|---------|---------|
-| REDIS_HOST / REDIS_PORT | Redis connection details. |
-| REDIS_USERNAME / REDIS_PASSWORD | A separate ACL login from `telegram_gateway`'s own. |
-| REDIS_DB | Logical database index - defaults to `1`. |
-| REDIS_SOCKET_CONNECT_TIMEOUT / REDIS_SOCKET_TIMEOUT | Network-level timeouts. |
-| REDIS_SOCKET_KEEPALIVE | Whether the client keeps its TCP connection alive between operations. |
-| REDIS_HEALTH_CHECK_INTERVAL | How often the client pings the connection. |
-| REDIS_TASK_MAX_ATTEMPTS / REDIS_TASK_RETRY_DELAY | Bounded retry applied to each Redis call. |
-
 #### Postgres Connection
 
 | Variable | Purpose |
@@ -291,6 +277,7 @@ Exits `0` on success, `1` on failure - check the container logs either way for d
 | DB_QUEUE_DRAIN_SECONDS | Time given to current requests at shutdown before the queue is cleared (default 5). |
 | DB_CONNECT_TIMEOUT_SECONDS | Limit on one connection attempt. |
 | DB_CONNECT_RETRY_DELAY_SECONDS | Delay between startup connection attempts while PostgreSQL is unreachable. |
+| DB_QUERY_MAX_ATTEMPTS / DB_QUERY_RETRY_DELAY_SECONDS | Bounded retry applied to each query whose connection fails (default 3 attempts, 1 second apart). |
 
 ## Project Architecture
 
@@ -307,7 +294,8 @@ flowchart TD
         LLMServices --> LLMTest["test_llm_tokens() - smoke test per configured provider"]
         LLMTest --> PG["initialise_postgres_connection() - retries until reachable"]
         PG --> RMQ["initialise_rabbitmq_connection() - retries until reachable"]
-        RMQ --> BotStarted["_push_bot_started() - publish {type: bot_started}, best-effort"]
+        RMQ --> Tables["initialise_database() - creates any missing table"]
+        Tables --> BotStarted["_push_bot_started() - publish {type: bot_started}, best-effort"]
         BotStarted --> Resync["resync_orphaned_sessions() - request session_reset per orphaned session"]
         Resync --> Schedule["start_session_reset_schedule() - no-op unless SESSION_RESET_TIME is set"]
         Schedule --> Consumer["start_queue_consumer()"]
@@ -338,7 +326,7 @@ flowchart TD
     CR -.-> RS1
 
     subgraph GAFlow["_handle_gateway_alert()"]
-        GA1["record occurrence in Redis"] --> GA2{"should notify? (Redis cooldown, fails open)"}
+        GA1["record occurrence in PostgreSQL"] --> GA2{"should notify? (PostgreSQL cooldown, fails open)"}
         GA2 -- no --> GA3["log INFO - suppressed"]
         GA2 -- yes --> GA4["send_mail()"]
         GA4 -- sent --> GA5["mark notified"]
@@ -350,7 +338,7 @@ flowchart TD
     end
 
     subgraph SWFlow["SessionWorker"]
-        SW1["submit(): queue message + mark_task_active()"] --> SW2["_run(): block for one message, drain the rest"]
+        SW1["submit(): mark_task_active() + queue message"] --> SW2["_run(): block for one message, drain the rest"]
         SW2 --> SW3{"batch size > 1?"}
         SW3 -- yes --> SW4["close every task_id except the last"]
         SW3 -- no --> SW5
@@ -375,14 +363,13 @@ flowchart TD
     S1 --> S1b["shutdown_all_session_workers()"]
     S1b --> S1c["terminate_llm_services() - stops each provider's own always-on service, if started"]
     S1c --> S2["close_rabbitmq_connection()"]
-    S2 --> S3["close_redis_connection()"]
-    S3 --> S4["close_postgres_connection()"]
-    S4 --> Exit(["Process exit"])
+    S2 --> S3["close_postgres_connection()"]
+    S3 --> Exit(["Process exit"])
 
     RMQ -.->|depends on| RabbitMQ[("RabbitMQ")]
     LLMTest -.->|depends on| Claude[("LLM providers")]
     LLMServices -.->|depends on| Claude
     GA4 -.->|depends on, optional| SMTP[("SMTP relay")]
     PG -.->|depends on| Postgres[("PostgreSQL")]
-    GA1 -.->|depends on, optional| Redis[("Redis")]
+    GA1 -.->|fails open| Postgres
 ```

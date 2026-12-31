@@ -6,6 +6,7 @@
 #
 # Features    :
 #   - Records when a session reset was triggered, retrieves it, and clears it.
+#   - Stores and retrieves whether Tier 2's gateway_alert is armed.
 #
 # Notes       :
 #   - The gateway_persistent table and its row are created by database.py::initialise_database().
@@ -80,5 +81,47 @@ def clear_session_reset_trigger() -> None:
     with request_postgres_connection() as conn:
         with conn.cursor() as cur:
             cur.execute("UPDATE gateway_persistent SET session_reset_trigger = NULL")
+
+@retry_on_connection_error
+def get_tier2_alert_armed() -> bool:
+    """
+    Retrieves whether Tier 2's gateway_alert is armed.
+
+    Args:
+        None
+
+    Returns:
+        bool:
+            True if no alert is outstanding; False if a gateway_alert has not yet been followed by its gateway_recover.
+
+    Raises:
+        OperationalError:
+            If PostgreSQL cannot be reached.
+    """
+    with request_postgres_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT tier2_alert_armed FROM gateway_persistent")
+            (db_tier2_alert_armed,) = cur.fetchone()
+            return db_tier2_alert_armed
+
+@retry_on_connection_error
+def set_tier2_alert_armed(armed: bool) -> None:
+    """
+    Stores whether Tier 2's gateway_alert is armed.
+
+    Args:
+        armed (bool):
+            True if no alert is outstanding; False once a gateway_alert has been raised.
+
+    Returns:
+        None
+
+    Raises:
+        OperationalError:
+            If PostgreSQL cannot be reached.
+    """
+    with request_postgres_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE gateway_persistent SET tier2_alert_armed = %s", (armed,))
 
 # =============================================================================

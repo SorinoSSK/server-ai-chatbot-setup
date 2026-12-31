@@ -31,8 +31,9 @@ Condensed on 2026-12-28 from a longer record. Obsolete items were removed, and d
 | 17 | API retry and billing errors | 🟡 Ongoing | Claude billing (BS-16) |
 | 18 | Codex interface | 🟡 Ongoing | Optional items only |
 | 19 | Media attachments | 🟡 Ongoing | Test the download layer (BS-21) |
-| 20 | Persistent sessions, workspace and memory | 🟡 Ongoing | Create the tables (BS-49), approve the rest (BS-33) |
+| 20 | Persistent sessions, workspace and memory | 🟡 Ongoing | Rebuild and start without Redis (BS-39), approve the rest (BS-33) |
 | 21 | Start-up and shutdown concerns | 🟡 Ongoing | Publish retry (BS-54) |
+| 22 | Session compaction ("gather thoughts") | 🟡 Ongoing | Measure a long chat (BS-55) |
 
 **Action list: P1 and P2 items, highest priority first.**
 
@@ -65,8 +66,8 @@ Condensed on 2026-12-28 from a longer record. Obsolete items were removed, and d
 | BS-31 | P2 | DECIDE | Video handling per provider | 19 |
 | BS-32 | P2 | CHECK | Qwen's media input schema | 19 |
 | BS-46 | P2 | TEST | Trial the note tools on the installed Claude SDK (blocked by BS-33) | 20 |
-| BS-49 | P2 | BUILD | Create the 2 sanctuary tables at startup | 20 |
-| BS-39 | P2 | BUILD | Write the 3 sanctuary key behaviours on Postgres and stop using Redis (blocked by BS-49, switch-over also by BS-47) | 20 |
+| BS-39 | P2 | BUILD | Rebuild and start the sanctuary without Redis, then remove the Redis container (switch-over blocked by BS-47) | 20 |
+| BS-57 | P2 | DECIDE | Whether to send a reset at every startup | 20 |
 | BS-47 | P2 | TEST | Write test of the SSD, and a real reboot with Postgres on it | 20 |
 | BS-40 | P2 | BUILD | Sessions and unfinished tasks survive a restart (blocked by BS-39 and BS-33) | 20 |
 | BS-41 | P2 | BUILD | Per-chat workspace, notes and memory (blocked by BS-40 and BS-46, and by TG-11) | 20 |
@@ -75,6 +76,7 @@ Condensed on 2026-12-28 from a longer record. Obsolete items were removed, and d
 | BS-44 | P2 | BUILD | Make both resets consolidate first (blocked by BS-42) | 20 |
 | BS-45 | P2 | TEST, DOC | Tests and documentation for the rewrite | 20 |
 | BS-54 | P2 | BUILD | Retry a publish when RabbitMQ's host name cannot be found | 21 |
+| BS-55 | P2 | TEST | The tokens that compacting a long chat saves | 22 |
 
 P3 items are listed only in their own sections.
 
@@ -86,18 +88,22 @@ P3 items are listed only in their own sections.
 
 **What was done**
 - One `python:3.12.4-slim` image runs the application, for both dev and prod Dockerfiles.
-- The native `claude` CLI is installed for the application user. `claude-agent-sdk` is pinned at 0.2.152, and that version was confirmed in the running container on 2026-12-28.
+- The native `claude` CLI is installed for the application user. `claude-agent-sdk` is pinned at 0.2.199 since 2026-12-31. It was 0.2.152 before. The new version was confirmed in the running container the same day (BS-56).
+- 0.2.199 was tried in a temporary folder in the container before the change. The application's code ran on it unchanged, including a compaction, with RabbitMQ and Redis replaced by stand-ins.
 
 **Behaviour**
 - The application talks to Claude through the SDK. The CLI is for administrator use, such as `claude setup-token`.
-- `bot_directory/claude` is mounted to `~/.claude`, so an administrator's login and Claude's transcripts survive a container being recreated.
+- `bot_directory/claude` is mounted to `~/.claude`, so that an administrator's login survives a container being recreated. On 2026-12-31 the folder was found empty and owned by `root`, so the application cannot write to it. OAuth chats are kept in memory only (section 22).
+- `libraries/claude/chat.json` asks for `sonnet`, so the SDK version decides the model. It was Sonnet 5 on 0.2.152 and is Sonnet 5.5 on 0.2.199.
 - Codex, DeepSeek and Qwen are called over REST and need no CLI.
 - In the dev deployment, cloned repositories have their own volume at `sanctuary/repositories/` under `CHATBOT_DATA_PATH` (`/mnt/rpi_pool/applications/ai_bots`). Each service has a log volume, at `sanctuary/` and `gateway/` under `CHATBOT_LOGS_PATH` (`/mnt/rpi_pool/applications/ai_bots/logs`). Sessions and Git SSH keys stay in the repository's `data` folder. The gateway has no data volume because it only writes logs. Notes and images will also go under `sanctuary/` once they are built (section 20). The root `setup.sh` creates the folders, owned by the user who ran it, even through `sudo`. The standalone `setup.sh` in each service still uses the `data` folder in the repository for everything.
 
 **Why**
 - The native installer avoids adding Node and picks the right build for the host. Installing it as the application user lets the app and `docker exec` share one installation.
+- SDK 0.2.199 was chosen because it includes Claude Code 2.1.352, the version Anthropic marks as stable. The latest, 0.2.205, also passed the compaction test, but it was a week old and moves `sonnet` to the newly released Sonnet 5.6.
 
 **Still open**
+- 🟢 **P2 · TEST** [BS-56] Rebuild with SDK 0.2.199, then test a normal chat and a web search on the live bot. Both worked on 2026-12-31. A question about gold and DBS used 3 searches and 23,920 tokens. A similar one on 0.2.152 used 8 searches, 3 of them meaningless, and 94,790 tokens.
 - 🔴 **P2 · TEST** [BS-19] Build the image on x86_64 and confirm that the SDK and CLI include real binaries. The Raspberry Pi (arm64) build is in use.
 
 ---
@@ -126,7 +132,7 @@ P3 items are listed only in their own sections.
 
 **What was done**
 - One consumer thread reads the inbound queue and routes by `session_id` to a long-lived `SessionWorker` thread. Each worker has its own inbox and publish connection.
-- Active tasks are recorded in Redis so that work left behind by a crash can be found at startup.
+- Active tasks are recorded in Postgres (Redis until 2026-12-31) so that work left behind by a crash can be found at startup.
 
 **Behaviour**
 - A session handles one turn at a time, in arrival order. Messages already waiting are combined into one turn. Every task except the last is closed silently, and the last one receives the reply.
@@ -148,12 +154,12 @@ P3 items are listed only in their own sections.
 
 **What was done**
 - `smtp_handler.py` sends email and has a manual test command.
-- `gateway_alert` and `gateway_recover` from the gateway are handled, with a Redis-backed limit on emails.
+- `gateway_alert` and `gateway_recover` from the gateway are handled, with a limit on emails stored in Postgres (Redis until 2026-12-31).
 
 **Behaviour**
 - Every alert is logged and counted. At most one email is sent per `GATEWAY_ALERT_NOTIFY_COOLDOWN_SECONDS` (24 hours by default). A failed email does not start the cooldown, so the next alert tries again.
 - `gateway_recover` clears the limit, so a new incident is reported straight away.
-- If Redis is unavailable, the email is sent anyway.
+- If Postgres is unavailable, the email is sent anyway.
 
 **Why**
 - An alert means Telegram is unreachable, so it is sent by email instead.
@@ -237,7 +243,7 @@ P3 items are listed only in their own sections.
 - An exhausted balance is reported separately for Codex, DeepSeek and Qwen (section 17). Every other provider failure reaches the user as the general `call_pipeline_unavailable`.
 
 **Still open**
-- 🔴 **P2 · DECIDE** [BS-18] Whether to add a distinct "provider unavailable" error, and whether to pause a provider after its quota runs out. Claude's rate-limit and authentication errors would first need checking against SDK 0.2.152.
+- 🔴 **P2 · DECIDE** [BS-18] Whether to add a distinct "provider unavailable" error, and whether to pause a provider after its quota runs out. Claude's rate-limit and authentication errors would first need checking against SDK 0.2.199.
 
 ---
 
@@ -528,7 +534,7 @@ P3 items are listed only in their own sections.
   - Each service retries both without a limit, every 5 seconds, and a stop request ends the wait. A wrong password is also retried, with its own log message.
   - A connection attempt is limited to 10 seconds. Connections are checked before use, and broken ones are discarded.
   - Postgres and RabbitMQ have `oom_score_adj: -500`, so the kernel stops other processes first when memory runs out.
-- Redis still has to be healthy before the bots are created, because the gateway tries it only once (`telegram_gateway/CODE_TODO.md` section 5).
+- Redis had to be healthy before the bots were created, because the gateway tried it only once (`telegram_gateway/CODE_TODO.md` section 5). Neither service waits for it since 2026-12-31.
 - Not copied from that project: `restart: always` (this one uses `unless-stopped`), and using the username as the password.
 - Tested in a separate Compose project: start-up with each dependency missing, a Postgres restart, a wrong password, a stop while waiting, both services on the shared login, and data surviving `down --volumes`. It has run in the live deployment since the evening of 2026-12-28, and both services connected to Postgres there.
 
@@ -611,18 +617,20 @@ Design and reasons:
 
 **Step 4: create 2 tables for the sanctuary (BS-49)**
 
-- 🔴 **Step 4.1** Create `sanctuary_active_tasks`, the tasks accepted but not finished.
-  - 🔴 4.1.1 Task ID as the primary key.
-  - 🔴 4.1.2 Session ID required.
-- 🔴 **Step 4.2** Create `sanctuary_alert_throttle`, the alert count and the last email time.
-  - 🔴 4.2.1 Allow a single row only.
-  - 🔴 4.2.2 Leave both times empty until the first alert.
-- 🔴 **Step 4.3** Call the table creation from `initialise_application()`.
-  - 🔴 4.3.1 Put the creation in its own function that goes through the adapter.
-  - 🔴 4.3.2 Create both tables in one transaction.
-  - 🔴 4.3.3 Add it as the first step in the list passed to `_run_startup_steps()`, before `resync_orphaned_sessions`.
+🟢 Completed on 2026-12-31. The live tables are created at the next restart of `bot_sanctuary`.
+
+- 🟢 **Step 4.1** Create `sanctuary_active_tasks`, the tasks accepted but not finished.
+  - 🟢 4.1.1 Task ID as the primary key.
+  - 🟢 4.1.2 Session ID required.
+- 🟢 **Step 4.2** Create `sanctuary_alert_throttle`, the alert count and the last email time.
+  - 🟢 4.2.1 Keep a single row only. As you decided on 2026-12-31, the table has no ID and follows `gateway_persistent`: the row is inserted at startup only if the table is empty.
+  - 🟢 4.2.2 Leave both times empty until the first alert.
+- 🟢 **Step 4.3** Call the table creation from `initialise_application()`.
+  - 🟢 4.3.1 Put the creation in its own function that goes through the adapter, `initialise_database()` in `utils_postgres/database.py`.
+  - 🟢 4.3.2 Create both tables in one transaction.
+  - 🟢 4.3.3 Add it as the first step in the list passed to `_run_startup_steps()`, before `resync_orphaned_sessions`.
   - 🟢 4.3.4 Retry if the connection is lost, and stop start-up only for an unexpected error. `initialise_application()` already does both.
-  - 🔴 4.3.5 Test on an empty database, then again with the tables already there.
+  - 🟢 4.3.5 Test on an empty database, then again with the tables already there. Both passed on 2026-12-31 in a temporary schema, and the second run kept the existing rows.
 
 Created at startup with `CREATE TABLE IF NOT EXISTS`, after Postgres connects and before the search for unfinished tasks. The statements ran without errors on a temporary `postgres:18.6` container. The gateway's 6 tables are in `telegram_gateway/CODE_TODO.md` section 15, and each service creates only its own.
 
@@ -634,14 +642,16 @@ CREATE TABLE IF NOT EXISTS sanctuary_active_tasks (
 );
 
 CREATE TABLE IF NOT EXISTS sanctuary_alert_throttle (
-    id BOOLEAN PRIMARY KEY DEFAULT TRUE CHECK (id),
     occurrence_count INTEGER NOT NULL DEFAULT 0,
     count_expires_at TIMESTAMPTZ,
     last_notified_at TIMESTAMPTZ
 );
+
+INSERT INTO sanctuary_alert_throttle (occurrence_count)
+SELECT 0 WHERE NOT EXISTS (SELECT 1 FROM sanctuary_alert_throttle);
 ```
 
-- The check on `sanctuary_alert_throttle.id` allows only one row.
+- `sanctuary_alert_throttle` first had an `id` column whose check allowed only one row. It was removed on 2026-12-31 to match the gateway. The database no longer enforces the single row, so step 5 must only update it and never insert or delete.
 - Tables start with `sanctuary_` and do not refer to the gateway's tables, so the services stay independent.
 
 **Step 4: points to note**
@@ -651,30 +661,34 @@ CREATE TABLE IF NOT EXISTS sanctuary_alert_throttle (
 
 Function names, arguments, return values and failure values stay the same.
 
-- 🔴 **Step 5.1** `bot_sanctuary:active_tasks` → `sanctuary_active_tasks`. Record a task when it is accepted, remove it when it is finished, and list all at startup. It never expires. If the list cannot be read, assume nothing was left behind. Functions: `mark_task_active()`, `mark_task_complete()`, `sweep_orphaned_sessions()`.
-  - 🔴 5.1.1 Insert the task. If it is already there, update its session.
-  - 🔴 5.1.2 Delete the task when it is finished. Deleting one that is not there is not an error.
-  - 🔴 5.1.3 List all as task and session pairs, as today.
-  - 🔴 5.1.4 **Proposed:** record the task before it enters the worker's inbox, and remove the record if the inbox is full. This changes `SessionWorker.submit()`.
-  - 🔴 5.1.5 Test a crash with one unfinished task, and a normal restart with none.
-- 🔴 **Step 5.2** `bot_sanctuary:gateway_alert:count` → `occurrence_count` and `count_expires_at` in `sanctuary_alert_throttle`. Add one and return the new count, in one update. The 24-hour window starts at the first alert and is not renewed by later ones. After it ends, the count starts again at 1. Functions: `record_gateway_alert_occurrence()`, `reset_gateway_alert_throttle()`.
-  - 🔴 5.2.1 Add one and return the new count in one statement.
-  - 🔴 5.2.2 Start again at 1 when the window has ended or was never set.
-  - 🔴 5.2.3 Return nothing if the query fails, as today.
-  - 🔴 5.2.4 Test the first alert, a repeated alert and one after the window.
-- 🔴 **Step 5.3** `bot_sanctuary:gateway_alert:last_notified_at` → `last_notified_at` in `sanctuary_alert_throttle`. Record when an email was sent, and allow the next one after 24 hours. If the check fails, send the email anyway. Functions: `should_notify_gateway_alert()`, `mark_gateway_alert_notified()`, `reset_gateway_alert_throttle()`.
-  - 🔴 5.3.1 Save the time only after the email was sent.
-  - 🔴 5.3.2 Allow an email if no time is saved or 24 hours have passed.
-  - 🔴 5.3.3 Allow the email if the check fails.
-  - 🔴 5.3.4 Clear the count and the time together on `gateway_recover`.
+🟢 Completed on 2026-12-31. The seven functions are in `active_task.py` and `alert_throttle.py` in `utils_postgres/`, and the application uses them from its next restart.
+
+- 🟢 **Step 5.1** `bot_sanctuary:active_tasks` → `sanctuary_active_tasks`. Record a task when it is accepted, remove it when it is finished, and list all at startup. It never expires. If the list cannot be read, assume nothing was left behind. Functions: `mark_task_active()`, `mark_task_complete()`, `sweep_orphaned_sessions()`.
+  - 🟢 5.1.1 Insert the task. If it is already there, update its session.
+  - 🟢 5.1.2 Delete the task when it is finished. Deleting one that is not there is not an error.
+  - 🟢 5.1.3 List all as task and session pairs, as today.
+  - 🟢 5.1.4 Record the task before it enters the worker's inbox, and remove the record if the inbox is full. Done on 2026-12-31 in `SessionWorker.submit()`.
+  - 🟢 5.1.5 Test a crash with one unfinished task, and a normal restart with none. Both passed on 2026-12-31 with a stand-in for RabbitMQ: the first sent one `session_reset`, the second none.
+- 🟢 **Step 5.2** `bot_sanctuary:gateway_alert:count` → `occurrence_count` and `count_expires_at` in `sanctuary_alert_throttle`. Add one and return the new count, in one update. The 24-hour window starts at the first alert and is not renewed by later ones. After it ends, the count starts again at 1. Functions: `record_gateway_alert_occurrence()`, `reset_gateway_alert_throttle()`.
+  - 🟢 5.2.1 Add one and return the new count in one statement.
+  - 🟢 5.2.2 Start again at 1 when the window has ended or was never set.
+  - 🟢 5.2.3 Return nothing if the query fails, as today.
+  - 🟢 5.2.4 Test the first alert, a repeated alert and one after the window. All passed on 2026-12-31 in a temporary schema.
+- 🟢 **Step 5.3** `bot_sanctuary:gateway_alert:last_notified_at` → `last_notified_at` in `sanctuary_alert_throttle`. Record when an email was sent, and allow the next one after 24 hours. If the check fails, send the email anyway. Functions: `should_notify_gateway_alert()`, `mark_gateway_alert_notified()`, `reset_gateway_alert_throttle()`.
+  - 🟢 5.3.1 Save the time only after the email was sent. `_handle_gateway_alert()` already does this.
+  - 🟢 5.3.2 Allow an email if no time is saved or 24 hours have passed.
+  - 🟢 5.3.3 Allow the email if the check fails.
+  - 🟢 5.3.4 Clear the count and the time together on `gateway_recover`.
 
 Rules that apply to step 5:
 - Each function repeats its `with request_postgres_connection()` block a limited number of times after an `OperationalError`, then returns its usual failure value. The settings for this replace `REDIS_TASK_MAX_ATTEMPTS` and `REDIS_TASK_RETRY_DELAY`.
+- The retry is the gateway's `retry_on_connection_error()`, with the same settings: `DB_QUERY_MAX_ATTEMPTS` (3) and `DB_QUERY_RETRY_DELAY_SECONDS` (1). The gateway's functions then raise the error, while these return their failure value through `return_on_failure()`, because their callers do not catch errors.
 - `gateway_recover` clears the count and the last email time in one update.
 - `sanctuary_active_tasks` holds no message text, so it shows that a task was interrupted but cannot run it again. BS-40 adds that.
 
 **Step 5: points to note**
-- **Why 5.1.4 is proposed.** Today a task enters the inbox first and is recorded second. A task that finishes in between leaves a record that nothing removes, and the next startup then resets every chat. A wait in the queue would make that gap longer.
+- **Why 5.1.4 was needed.** A task used to enter the inbox first and be recorded second. A task that finished in between left a record that nothing removed, and the next startup then reset every chat. A wait in the queue would have made that gap longer.
+- **What the records are for.** They are read only at startup, to decide whether to ask for a reset. A restart always loses every chat, so with no task open they are lost without a notice. Sending a reset at every startup instead, which would make the records unnecessary, was suggested on 2026-12-31 and is not decided (BS-57).
 - **A record can still outlive its task.** If deleting it fails after every retry, the next startup resets every chat, as today. BS-40 removes that reset.
 - **The alert count can be one too high** after a lost commit. It only appears in the log.
 - **No clean-up thread is needed here.** The gateway's clean-up thread and the reasons are in `telegram_gateway/CODE_TODO.md` section 15 (TG-15).
@@ -691,17 +705,17 @@ Added from the existing plan, so that the end of the move can be tracked too.
   - 🔴 6.2.1 Wait until no task is open.
   - 🔴 6.2.2 Switch both services in the same restart.
   - 🔴 6.2.3 Send a message, a draft, a poll and a reset on the live bot, then restart both services and check that the state is kept.
-- 🔴 **Step 6.3** Remove Redis from the code.
-  - 🔴 6.3.1 Delete `utils_redis/` in both services, along with the `REDIS_*` settings and the start and stop calls.
-  - 🔴 6.3.2 Remove `redis` from both `requirements.txt` files.
-  - 🔴 6.3.3 Correct the comments and docstrings that mention Redis.
-- 🔴 **Step 6.4** Remove Redis from the deployment.
-  - 🔴 6.4.1 Remove the service, its volume and the `depends_on` entries from `compose.dev.yml`.
-  - 🔴 6.4.2 Remove its variables from `config_sample.ini` and the three `setup.sh` files.
+- 🟢 **Step 6.3** Remove Redis from the code. Done in both services on 2026-12-31, before the live switch-over.
+  - 🟢 6.3.1 Delete `utils_redis/` in both services, along with the `REDIS_*` settings and the start and stop calls.
+  - 🟢 6.3.2 Remove `redis` from both `requirements.txt` files.
+  - 🟢 6.3.3 Correct the comments and docstrings that mention Redis.
+- 🟡 **Step 6.4** Remove Redis from the deployment.
+  - 🟡 6.4.1 Remove the service, its volume and the `depends_on` entries from `compose.dev.yml`. All were removed from the file on 2026-12-31, with the health check and both accounts. The running `chatbot-redis` container is still needed by the old code in memory, so it is removed at the switch-over.
+  - 🟡 6.4.2 Remove its variables from `config_sample.ini` and the three `setup.sh` files. Done on 2026-12-31, except for four names in the main `setup.sh`. Its list decides which values are masked when `config_sample.ini` is generated from `config.ini`, so removing them first would copy the real Redis passwords into the sample. Delete the Redis section from `config.ini`, then those four names.
   - 🔴 6.4.3 Keep the Redis data folder until the new version has run well, then delete it by hand.
-- 🔴 **Step 6.5** Update the documents.
-  - 🔴 6.5.1 Update both `README.md` files, `telegram_gateway/CODE_SEQUENCE_DIAGRAM.md` and `AI_AGENT_ARCHITECTURE.md`.
-  - 🔴 6.5.2 Leave `telegram_gateway/CODE_NON_COMPLIANCE.md` to its owner, because it is a protected record.
+- 🟢 **Step 6.5** Update the documents.
+  - 🟢 6.5.1 Update both `README.md` files, `telegram_gateway/CODE_SEQUENCE_DIAGRAM.md` and `AI_AGENT_ARCHITECTURE.md`. Done on 2026-12-31. `Architectural_ReferBack.txt` still mentions Redis, because it records an earlier discussion.
+  - 🟢 6.5.2 Leave `telegram_gateway/CODE_NON_COMPLIANCE.md` to its owner, because it is a protected record.
 
 **Step 6: points to note**
 - **Going back.** Until 6.3, returning to Redis only needs the previous code. State created after the switch would not be in Redis.
@@ -740,9 +754,10 @@ Added from the existing plan, so that the end of the move can be tracked too.
 
 **Still open**
 - 🔴 **P1 · DECIDE** [BS-33] Approve the remaining stages and settle decisions 2 to 4 above.
-- 🔴 **P2 · TEST** [BS-46] Trial the note tools on Claude SDK 0.2.152 before building on them.
-- 🔴 **P2 · BUILD** [BS-49] Create the 2 tables at startup. The gateway half is TG-14.
-- 🟡 **P2 · BUILD** [BS-39] Write the 3 key behaviours, then stop using Redis. Only the container, shared login and connection pool are done. The gateway half is TG-12.
+- 🔴 **P2 · TEST** [BS-46] Trial the note tools on Claude SDK 0.2.199 before building on them.
+- 🟢 **P2 · BUILD** [BS-49] Create the 2 tables at startup. Done on 2026-12-31 (step 4). The gateway half is TG-14.
+- 🟡 **P2 · BUILD** [BS-39] Write the 3 key behaviours, then stop using Redis. Redis is gone from the code, the Compose file and the documents since 2026-12-31. The image rebuild, a live start and the clean-up of `config.ini` remain (step 6). The gateway half is TG-12.
+- 🔴 **P2 · DECIDE** [BS-57] Whether to send a reset at every startup instead of only after an unfinished task (step 5, points to note). Every user would get the reset notice at each restart, and the task records could be removed.
 - 🔴 **P2 · TEST** [BS-47] Run a sustained write test on the SSD, then reboot and confirm that every container starts. Docker is not ordered after the `/mnt/rpi_pool` mount, so it may start before the SSD is ready.
 - 🔴 **P2 · BUILD** [BS-40] Remove the startup deletion and the reset of every chat, resume Claude sessions, and re-run unfinished tasks.
 - 🔴 **P2 · BUILD** [BS-41] Workspace, note tools and `MEMORY.md`. Update the persona, which says it cannot access files or remember. Needs TG-11.
@@ -800,3 +815,42 @@ Added from the existing plan, so that the end of the move can be tracked too.
 
 **Still open**
 - 🔴 **P2 · BUILD** [BS-54] If the RabbitMQ container is stopped while the application runs, its host name cannot be found. `RabbitMQPublisher.publish()` does not catch that error (`socket.gaierror`), so the publish fails at once instead of being retried. Found while working on concern 4 and left out because it is outside it.
+
+---
+
+## 22. Session compaction ("gather thoughts")
+
+**Status:** 🟡 Ongoing
+
+**In short:** A user can send "<bot's name> gather thoughts" to have their own Claude session summarised and then carry on. The purpose is to reduce token usage (section 11). The gateway side is in `telegram_gateway/CODE_TODO.md` section 17.
+
+**What was done (2026-12-31)**
+- `process_message()` routes `session_compact_request` to the session's own worker. `_process_items()` in `session_worker.py` runs it in order, between the messages around it.
+- `compact_session()` in `agent_interface.py` checks that the provider is Claude and sends `/compact`.
+- `execute_session_compact()` in `call_dispatch_handler.py` sends one of two fixed replies and closes the task.
+- Claude clients on the OAuth path are created with `no-session-persistence`.
+- Tested in the container with real Claude, and with RabbitMQ and Redis replaced by stand-ins. A 7,040-token chat was compacted and a fact from before it was remembered.
+- Tested on the live bot. On SDK 0.2.152 the chat went from 19,487 tokens to 11,967 in the next message, and compaction took 69 seconds. On 0.2.199 it went from 11,422 to 7,300 in 11 seconds, and a fact from before it was remembered.
+- `get_context_usage()` in `agent_interface.py` reads a live session's context window usage. It goes through `claude_interface.py` to `context_usage_via_service()` in `claude_session_service.py`.
+- `check_compact_allowable()` in `agent_interface.py` checks whether a session has reached `COMPACT_MIN_TOKENS`, set to 100,000 in `config.py` for now, as you asked. `execute_session_compact()` calls it before compacting.
+
+**Behaviour**
+- `get_context_usage()` returns the SDK's full answer. `totalTokens` is the chat size, and in the test it matched the tokens sent with the last message exactly. It sends no message to Claude and never creates a session.
+- It returns `None` for another provider, for API key access, when there is no live session, and on a timeout or failure. The conversation is kept in every case. During a reply it waits for that reply, for up to 30 seconds.
+- Success is recognised by Claude's `compact_boundary` message. Claude sends no text of its own, so `settings.CLAUDE_COMPACTED` is returned in place of a reply.
+- A session below the limit is not compacted, and the user gets the normal "has gathered some thoughts" reply at once. The log says that it was skipped.
+- The same happens when the size cannot be read, which covers a new session, any provider other than Claude, and API key access. "Gather thoughts" therefore never compacts with an API key.
+- A compaction that fails gives the "couldn't gather any thoughts" reply. The reason is only in the log.
+- The API key path still saves to `~/.claude`, because it resumes each chat from there. It needs that folder to be writable for normal chat memory.
+
+**Why**
+- The command does not go through the Call pipeline. That would add the tool instructions to `/compact`, and its result would be sent back to Claude as invalid JSON, which costs tokens.
+- With the folder owned by `root`, `/compact` failed with `EACCES`. You asked to try without changing the permission, and not saving to disk removes the need to write there. Nothing is lost, because the OAuth path never resumed from disk.
+- `is_error` is not used to detect a failure, because it was `False` when compaction failed.
+- You asked for a small chat to be reported as done straight away, because compacting it costs more tokens than it saves.
+
+**Still open**
+- 🟡 **P2 · TEST** [BS-55] Measure the tokens saved on a long chat. The command itself works on the live bot. Estimated from Sonnet 5.5 API prices, compacting pays off from about 40,000 tokens when the chat carries on, or 15,000 before a break of over an hour, when the cache expires.
+- 🔴 **P2 · DECIDE** The final value of `COMPACT_MIN_TOKENS`. The largest chat measured so far was about 56,000 tokens, on 2026-09-16.
+- 🔴 **P3 · DECIDE** Whether to also compact automatically at a set size. Claude's own automatic compaction only starts at 367,000 tokens.
+- 🔴 **P3 · BUILD** Read the chat size with API key access, if that access is ever used, so that "gather thoughts" can compact there. Unverified: compaction with a real API key.

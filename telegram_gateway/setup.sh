@@ -79,8 +79,6 @@ tg_dev_run_docker()
             -e "TELEGRAM_BOT_NAME=${CHATBOT_NAME}" \
             -e "Q_USER=${CHATBOT_RABBITMQ_USERNAME}" \
             -e "Q_PASSWORD=${CHATBOT_RABBITMQ_PASSWORD}" \
-            -e "REDIS_USERNAME=${CHATBOT_REDIS_USERNAME}" \
-            -e "REDIS_PASSWORD=${CHATBOT_REDIS_PASSWORD}" \
             -e "DB_DATABASE=${CHATBOT_POSTGRES_DATABASE}" \
             -e "DB_USER=${CHATBOT_POSTGRES_USERNAME}" \
             -e "DB_PASSWORD=${CHATBOT_POSTGRES_PASSWORD}" \
@@ -98,8 +96,6 @@ tg_dev_run_docker()
             -e "TELEGRAM_BOT_NAME=${CHATBOT_NAME}" \
             -e "Q_USER=${CHATBOT_RABBITMQ_USERNAME}" \
             -e "Q_PASSWORD=${CHATBOT_RABBITMQ_PASSWORD}" \
-            -e "REDIS_USERNAME=${CHATBOT_REDIS_USERNAME}" \
-            -e "REDIS_PASSWORD=${CHATBOT_REDIS_PASSWORD}" \
             -e "DB_DATABASE=${CHATBOT_POSTGRES_DATABASE}" \
             -e "DB_USER=${CHATBOT_POSTGRES_USERNAME}" \
             -e "DB_PASSWORD=${CHATBOT_POSTGRES_PASSWORD}" \

@@ -8,6 +8,9 @@
 #   - Connection pool lifecycle management, with an unlimited startup retry.
 #   - Connections are checked before use, and broken ones are discarded.
 #   - Requests wait in arrival order while every connection is in use.
+#   - Functions marked with retry_on_connection_error() are repeated when the connection fails.
+#   - Functions marked with return_on_failure() log an error and return a set value instead of raising it.
+#   - Creates the application's tables at startup.
 #
 # Notes       :
 #   - Always use request_postgres_connection() to reach the database.
@@ -23,10 +26,12 @@ import threading
 import time
 
 from collections import deque
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from functools import wraps
+from typing import Any
 
-from psycopg2 import OperationalError
+from psycopg2 import InterfaceError, OperationalError
 from psycopg2.extensions import connection
 from psycopg2.pool import ThreadedConnectionPool
 
@@ -50,6 +55,11 @@ _queue_closing = False
 _thread_state = threading.local()
 
 # =============================================================================
+
+class PostgresQueueError(OperationalError):
+    """
+    Raised when a request waited too long in the queue, or was refused because the pool is closing.
+    """
 
 class _QueueTicket:
     """
@@ -226,6 +236,69 @@ def request_postgres_connection() -> Iterator[connection]:
             _thread_state.holds_connection = False
             _leave_queue()
 
+def retry_on_connection_error(func: Callable) -> Callable:
+    """
+    Decorator that repeats a function when its PostgreSQL connection fails, up to DB_QUERY_MAX_ATTEMPTS times in total.
+
+    Args:
+        func (Callable):
+            Function that opens its own request_postgres_connection().
+
+    Returns:
+        Callable:
+            The function with the retry applied.
+
+    Raises:
+        OperationalError:
+            If every attempt fails.
+        PostgresQueueError:
+            If the queue refuses the request, which is not retried.
+
+    Notes:
+        - The whole function runs again, so it must be safe to repeat.
+        - Any other error is raised at once.
+    """
+    @wraps(func)
+    def wrapper(*args, **kwargs):
+        for attempt in range(1, settings.DB_QUERY_MAX_ATTEMPTS + 1):
+            try:
+                return func(*args, **kwargs)
+            except PostgresQueueError:
+                raise
+            except (OperationalError, InterfaceError) as e:
+                if attempt < settings.DB_QUERY_MAX_ATTEMPTS:
+                    logger.warning(f"PostgreSQL connection failed in {func.__name__}() (attempt {attempt}/{settings.DB_QUERY_MAX_ATTEMPTS}): {str(e).strip()}. Retrying in {settings.DB_QUERY_RETRY_DELAY_SECONDS}s...")
+                    time.sleep(settings.DB_QUERY_RETRY_DELAY_SECONDS)
+                else:
+                    raise OperationalError(f"{func.__name__}() failed after {attempt} attempts: {str(e).strip()}") from e
+    return wrapper
+
+def return_on_failure(failure_value: Any) -> Callable:
+    """
+    Decorator that logs any error a function raises and returns a set value instead.
+
+    Args:
+        failure_value (Any):
+            Value to return when the function fails.
+
+    Returns:
+        Callable:
+            The decorator to apply.
+
+    Notes:
+        - Place it above retry_on_connection_error(), so every retry is used first.
+    """
+    def decorator(func: Callable) -> Callable:
+        @wraps(func)
+        def wrapper(*args, **kwargs):
+            try:
+                return func(*args, **kwargs)
+            except Exception:
+                logger.exception(f"{func.__name__}() failed with arguments {args}; returning {failure_value}.")
+                return failure_value
+        return wrapper
+    return decorator
+
 def _join_queue() -> None:
     """
     Takes a free connection slot, or waits in arrival order until one is handed over.
@@ -237,7 +310,7 @@ def _join_queue() -> None:
         None
 
     Raises:
-        OperationalError:
+        PostgresQueueError:
             If the pool is closing or no slot is handed over in time.
     """
     global _connections_in_use
@@ -245,7 +318,7 @@ def _join_queue() -> None:
     ticket = None
     with _queue_condition:
         if _queue_closing:
-            raise OperationalError("The PostgreSQL connection pool is closing.")
+            raise PostgresQueueError("The PostgreSQL connection pool is closing.")
         elif _connections_in_use < settings.DB_POOL_MAX_CONN:
             _connections_in_use += 1
         else:
@@ -268,7 +341,7 @@ def _wait_for_turn(ticket: _QueueTicket) -> None:
         None
 
     Raises:
-        OperationalError:
+        PostgresQueueError:
             If the wait exceeds DB_QUEUE_TIMEOUT_SECONDS or the queue is cleared.
     """
     started_at = time.monotonic()
@@ -290,9 +363,9 @@ def _wait_for_turn(ticket: _QueueTicket) -> None:
     if ticket.granted:
         logger.info(f"Queued PostgreSQL request started after {time.monotonic() - started_at:.1f}s.")
     elif ticket.event.is_set():
-        raise OperationalError("The PostgreSQL request queue was cleared during shutdown.")
+        raise PostgresQueueError("The PostgreSQL request queue was cleared during shutdown.")
     else:
-        raise OperationalError(f"No PostgreSQL connection became free within {settings.DB_QUEUE_TIMEOUT_SECONDS}s.")
+        raise PostgresQueueError(f"No PostgreSQL connection became free within {settings.DB_QUEUE_TIMEOUT_SECONDS}s.")
 
 def _leave_queue() -> None:
     """
@@ -336,6 +409,45 @@ def _clear_queue() -> bool:
             _waiting.popleft().event.set()
 
         return _connections_in_use == 0
+
+def initialise_database() -> None:
+    """
+    Creates the application's tables if they do not exist, and the single sanctuary_alert_throttle row if it is empty.
+
+    Args:
+        None
+
+    Returns:
+        None
+
+    Raises:
+        OperationalError:
+            If PostgreSQL cannot be reached.
+
+    Notes:
+        - Requires initialise_postgres_connection() to have completed.
+        - Every table is created in one transaction, so a failure creates none of them.
+    """
+    with request_postgres_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS sanctuary_active_tasks (
+                    task_id TEXT PRIMARY KEY,
+                    session_id TEXT NOT NULL,
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                );
+
+                -- There should only be one row in this table at any point in time.
+                CREATE TABLE IF NOT EXISTS sanctuary_alert_throttle (
+                    occurrence_count INTEGER NOT NULL DEFAULT 0,
+                    count_expires_at TIMESTAMPTZ,
+                    last_notified_at TIMESTAMPTZ
+                );
+
+                INSERT INTO sanctuary_alert_throttle (occurrence_count)
+                SELECT 0 WHERE NOT EXISTS (SELECT 1 FROM sanctuary_alert_throttle);
+            """)
+    logger.info("PostgreSQL tables are ready.")
 
 def close_postgres_connection() -> None:
     """

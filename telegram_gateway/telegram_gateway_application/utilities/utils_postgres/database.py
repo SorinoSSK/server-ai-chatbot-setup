@@ -442,6 +442,9 @@ def initialise_database() -> None:
                     session_reset_trigger TIMESTAMPTZ
                 );
 
+                -- Adds the column to a table created before it existed.
+                ALTER TABLE gateway_persistent ADD COLUMN IF NOT EXISTS tier2_alert_armed BOOLEAN NOT NULL DEFAULT TRUE;
+
                 INSERT INTO gateway_persistent (session_reset_trigger)
                 SELECT NULL WHERE NOT EXISTS (SELECT 1 FROM gateway_persistent);
             """)

@@ -12,8 +12,7 @@ telegram_gateway/telegram_gateway_application
 - Python 3.12 (`python:3.12.4-slim` base image)
 - Runs as a Docker container on the project's isolated bridge network (`chatbot-app-network`)
 - Depends on RabbitMQ for internal messaging (see `utils_queue/queue.py`)
-- Depends on PostgreSQL for session/task/draft/poll state (see `utils_postgres/`) - its tables are created at startup
-- Depends on Redis for the alert state only (see `utils_redis/database.py`)
+- Depends on PostgreSQL for session/task/draft/poll and alert state (see `utils_postgres/`) - its tables are created at startup
 - Depends on the Telegram Bot API via a bot token (see `utils_telegram/`)
 
 ### Project Structure
@@ -25,7 +24,6 @@ telegram_gateway/telegram_gateway_application
 - `utilities/utils_gatekeeper/` - tracks repeated access attempts from unauthorised chats.
 - `utilities/utils_queue/` - RabbitMQ connection lifecycle, inbound message dispatch, and delivery-failure reporting.
 - `utilities/utils_postgres/` - PostgreSQL connection pool lifecycle, and the queue for a full pool. Always use `request_postgres_connection()` in a `with` block.
-- `utilities/utils_redis/` - Redis connection lifecycle and alert state storage.
 - `utilities/utils_session/` - graceful `session_reset` handling: per-chat defer-until-idle sweep, crash-recovery resync, a bounded force-apply ceiling, orchestrator ack, the chat-facing reset notice, and `bot_started` reconciliation. `task_reset_handler.py` clears expired tasks, drafts and polls on a schedule.
 - `utilities/utils_telegram/` - Telegram Bot API integration: inbound long-polling (`gateway_inbound.py`, which also detects the admin global-reset command and enforces its whitelist) and outbound sends (`gateway_outbound.py`), with supporting behaviours (typing indicator, draft keep-alive, poll debounce, inline keyboard buttons, Markdown-to-HTML conversion) under `utils_telegram/utilities/`.
 - `data/logs/` - runtime log output (rotating daily, see Logging below).
@@ -39,9 +37,9 @@ telegram_gateway/telegram_gateway_application
 3. Calls `initialise_application()` (`utilities/initialise.py`), which:
    - Opens the PostgreSQL connection pool, retrying until it is reachable.
    - Opens the RabbitMQ publish and consume connections.
-   - Creates the `gateway_sessions`, `gateway_tasks`, `gateway_drafts`, `gateway_polls` and `gateway_persistent` tables if they do not exist (`initialise_database()`, `utils_postgres/database.py`). `gateway_persistent` always holds a single row, inserted as null if the table is empty. PostgreSQL generates every `session_id` and `task_id`.
+   - Creates the `gateway_sessions`, `gateway_tasks`, `gateway_drafts`, `gateway_polls` and `gateway_persistent` tables if they do not exist (`initialise_database()`, `utils_postgres/database.py`). `gateway_persistent` always holds a single row, inserted with a null reset time and no outstanding alert if the table is empty. PostgreSQL generates every `session_id` and `task_id`.
    - Starts the RabbitMQ consumer on its own background thread.
-   - Opens the Redis connection.
+   - Loads whether a `gateway_alert` is outstanding from PostgreSQL (`load_tier2_alert_state()`, `utils_queue/error_handling.py`).
    - Sweeps PostgreSQL for any draft (`close_orphaned_drafts()`) and poll (`close_orphaned_polls()`) left behind by a previous run - each is closed out immediately, since their in-memory timers don't survive a restart. A poll that already has a timer was sent by this run and is left open.
    - Resyncs any deferred `session_reset` that became resolvable while the gateway was down (`resync_pending_resets()`, `utils_session/session_reset_handler.py`) - run only after the two sweeps above have both completed.
    - Starts the periodic `PENDING_RESET_MAX_WAIT_SECONDS` backstop sweep (`start_pending_reset_ceiling_sweep()`) - see "`session_reset`" under Response Queue Message Payloads below.
@@ -77,8 +75,7 @@ On the first `SIGINT`/`SIGTERM`, the signal handler raises `ShutdownRequested` o
 3. `stop_task_reset()` - signals the clean-up of expired tasks, drafts and polls to stop.
 4. `stop_queue_consumer()` - signals the RabbitMQ consumer to stop, and waits up to `Q_CONSUMER_STOP_TIMEOUT` for it to finish its current message.
 5. `close_rabbitmq_connection()` - closes both RabbitMQ channels/connections.
-6. `close_redis_connection()` - closes the Redis client.
-7. `close_postgres_connection()` - gives current PostgreSQL requests up to `DB_QUEUE_DRAIN_SECONDS` to finish, clears the queue, then closes the connection pool.
+6. `close_postgres_connection()` - gives current PostgreSQL requests up to `DB_QUEUE_DRAIN_SECONDS` to finish, clears the queue, then closes the connection pool.
 
 Dynamically spawned per-task threads are daemon threads and are not explicitly joined - they die with the process rather than being waited on.
 
@@ -124,7 +121,7 @@ docker restart <docker-container-name>
 | INFO | Normal application events, e.g. a message sent, a task pushed, a timer started or stopped. |
 | WARNING | A recoverable issue, e.g. a retried send, a first unauthorised access attempt. |
 | ERROR | A single operation failed and was dropped, e.g. a malformed payload. |
-| CRITICAL | A systemic failure requiring attention, e.g. a `gateway_alert`, or a failed RabbitMQ/Redis connection. |
+| CRITICAL | A systemic failure requiring attention, e.g. a `gateway_alert`, or a failed RabbitMQ connection. |
 
 ### Design Decisions
 - **Long-polling, not webhooks** - `getUpdates` is used instead of a webhook, avoiding the need for a publicly reachable inbound endpoint.
@@ -142,7 +139,8 @@ docker restart <docker-container-name>
 - Only one pending draft is held per session at a time - further media is rejected with a reminder rather than queued.
 - `sendDocument` by URL only supports `.pdf`/`.zip` files (a Telegram Bot API constraint) - other file types are rejected, and multipart upload is not implemented.
 - Draft/poll keep-alive progress is in-memory only - an application restart closes any in-flight draft/poll immediately rather than resuming it part-way through.
-- Requires PostgreSQL, RabbitMQ and Redis to be reachable at startup; Redis, in particular, is required before Telegram polling begins.
+- Requires PostgreSQL and RabbitMQ to be reachable at startup, before Telegram polling begins.
+- If the alert state cannot be saved, the alert or recovery is still sent, but a restart loads the previous state, so one `gateway_recover` can be lost or repeated.
 - A deferred `session_reset` applies the instant its chat's open task(s) naturally clear, with no forewarning sent beforehand ("nothing is sent to the chat while a reset is only deferred/waiting" - see `session_reset` below) - in a conversation with a single message after a lull, the reset (and its notice) can land immediately behind that one reply. This is the deferred design behaving as specified, not a defect, but is worth being aware of - see `TODO.md` §8's open question on whether it needs its own mitigation.
 
 ### Stored State
@@ -152,7 +150,7 @@ Everything that belongs to a session is linked to it in PostgreSQL, so deleting 
 ```text
 gateway_sessions            one per user in a chat
  │
- ├── gateway_tasks          0..N, expire after REDIS_TASK_MAPPING_TTL_SECONDS
+ ├── gateway_tasks          0..N, expire after TASK_MAPPING_TTL_SECONDS
  ├── gateway_drafts         0..1, expires after DRAFT_MAPPING_TTL_SECONDS
  └── gateway_polls          0..N, expire POLL_MAPPING_TTL_SECONDS after the latest answer
 
@@ -161,14 +159,14 @@ gateway_persistent          a single row for the whole gateway
 
 Each poll carries the `task_id` it was sent for, so its answer goes back to that task. It is not linked to `gateway_tasks`, because a poll can outlive its task.
 
-Redis holds a single key, `tier2_alert_armed` (`1` or `0`, no expiry), which says whether a `gateway_alert` is outstanding.
+`gateway_persistent` holds `session_reset_trigger`, when the outstanding reset was triggered, and `tier2_alert_armed`, which is false while a `gateway_alert` is outstanding. See `utils_postgres/persistent.py`.
 
 #### What a session reset deletes
 
 `_apply_session_reset()` in `utils_session/session_reset_handler.py` stops the chat's draft timer, reads the `session_id`, closes the session's open polls on Telegram, pushes `session_cleared`, then calls `delete_session(chat_id, user_id)` (`utils_postgres/user_session.py`). Pushing first means that a connection lost during the delete cannot lose the `session_id`. `bot_sanctuary` may receive the event twice, which is harmless. That one delete statement removes the session, its tasks, its draft, its polls and its waiting mark.
 
 - **Polls are closed before the session is deleted.** Closing one on Telegram needs its `message_id`, which is deleted with the session. Any answer already given is discarded.
-- **A waiting reset is not stored in Redis.** PostgreSQL holds it: `gateway_sessions.pending_reset` marks each waiting session, and `gateway_persistent.session_reset_trigger` holds when the reset was triggered. The mark is deleted with the session, and `_apply_session_reset()` clears the time once no session is waiting.
+- **A waiting reset is stored in PostgreSQL.** `gateway_sessions.pending_reset` marks each waiting session, and `gateway_persistent.session_reset_trigger` holds when the reset was triggered. The mark is deleted with the session, and `_apply_session_reset()` clears the time once no session is waiting.
 
 ### Environment Variables
 
@@ -205,6 +203,7 @@ Redis holds a single key, `tier2_alert_armed` (`1` or `0`, no expiry), which say
 | SESSION_RESET_ALLOWED_CHAT_IDS | Whitelist of chat IDs permitted to trigger the admin global-reset command. A `chat_id` outside this list, or text that doesn't match the command phrase, is treated as an ordinary message instead. |
 | PENDING_RESET_MAX_WAIT_SECONDS | Ceiling on how long a deferred `session_reset` may wait for its chat's open task_id(s) to naturally complete, before being force-applied regardless. |
 | PENDING_RESET_SWEEP_INTERVAL_SECONDS | How often the ceiling above is checked by the background sweep. |
+| TASK_MAPPING_TTL_SECONDS | How long a task is kept in PostgreSQL (default 86400). |
 | TASK_RESET_INTERVAL_SECONDS | How often expired tasks, drafts and polls are cleared from PostgreSQL (default 3600). |
 
 #### Telegram Delivery Behaviour
@@ -258,18 +257,6 @@ Redis holds a single key, `tier2_alert_armed` (`1` or `0`, no expiry), which say
 | Q_CONSUME_RETRY_DELAY | Delay before the consumer loop reconnects after a connection-level failure. |
 | Q_CONSUME_MAX_ATTEMPTS | Retry attempts for a message that fails to process before it is dropped. An unreachable PostgreSQL does not count. |
 | Q_CONSUMER_STOP_TIMEOUT | Maximum seconds to wait at shutdown for the consumer to finish its current message (default 10). |
-
-#### Redis
-| Variable | Purpose |
-|-----------|---------|
-| REDIS_HOST / REDIS_PORT / REDIS_DB | Redis connection target. |
-| REDIS_USERNAME / REDIS_PASSWORD | Redis credentials, if the server requires authentication. Empty by default (no auth). |
-| REDIS_SOCKET_CONNECT_TIMEOUT / REDIS_SOCKET_TIMEOUT | Bounds a Redis network-level stall so it fails fast into the existing retry logic instead of blocking indefinitely. |
-| REDIS_SOCKET_KEEPALIVE | Whether the Redis client keeps its TCP connection alive between operations. |
-| REDIS_HEALTH_CHECK_INTERVAL | How often the Redis client proactively pings the connection to detect a stale/dead socket. |
-| REDIS_TASK_RETRY_DELAY / REDIS_TASK_MAX_ATTEMPTS | Retry behaviour for Redis reads/writes. |
-| REDIS_TASK_MAPPING_TTL_SECONDS | Expiry for a `task_id` -> `chat_id`/`user_id` mapping. |
-| REDIS_FORCE_INFINITE_RETRY | Whether `initialise_redis_connection()` retries the startup connection indefinitely (`true`) or gives up after one attempt (`false`, default). |
 
 #### Postgres
 | Variable | Purpose |
@@ -406,7 +393,7 @@ Telegram is unreachable altogether (connection/timeout exhausted after `TELEGRAM
 - `unreachable` only fires once `GATEWAY_ALERT_FAILURE_THRESHOLD` (5 by default) consecutive send failures have accumulated across *all* sends - a single blip is expected noise, not a systemic signal.
 - Either way, fires **once per incident**: a successful send afterwards re-arms it, so an ongoing outage doesn't spam one alert per failed message.
 - Always logged at `CRITICAL` first, regardless of whether the push to `Q_CHANNEL_OUT` itself succeeds - so the alert stays visible via infra/log-based monitoring even if RabbitMQ is part of what's broken.
-- The armed/disarmed flag (whether an incident is currently outstanding) is persisted to Redis and reloaded at startup - so a `gateway_alert` resolved via a restart (e.g. a 401/404 fixed by updating `TELEGRAM_BOT_TOKEN`) still receives its paired `gateway_recover`. The consecutive-failure counter itself still resets to 0 on every restart, deliberately - only the armed flag survives.
+- The armed/disarmed flag (whether an incident is currently outstanding) is persisted to PostgreSQL and reloaded at startup - so a `gateway_alert` resolved via a restart (e.g. a 401/404 fixed by updating `TELEGRAM_BOT_TOKEN`) still receives its paired `gateway_recover`. The consecutive-failure counter itself still resets to 0 on every restart, deliberately - only the armed flag survives.
 
 #### `gateway_recover` (Tier 2 - systemic, not tied to any task)
 
@@ -608,8 +595,8 @@ flowchart TD
         PG --> RMQ["initialise_rabbitmq_connection()"]
         RMQ --> Tables["initialise_database()"]
         Tables --> Consumer["start_queue_consumer() - spawn thread"]
-        Consumer --> RedisInit["initialise_redis_connection()"]
-        RedisInit --> Drafts["close_orphaned_drafts()"]
+        Consumer --> AlertState["load_tier2_alert_state()"]
+        AlertState --> Drafts["close_orphaned_drafts()"]
         Drafts --> Polls["close_orphaned_polls()"]
         Polls --> Resync["resync_pending_resets()"]
         Resync --> Sweep["start_pending_reset_ceiling_sweep() - spawn thread"]
@@ -651,7 +638,6 @@ flowchart TD
     S1b --> S1c["stop_task_reset()"]
     S1c --> S2["stop_queue_consumer()"]
     S2 --> S3["close_rabbitmq_connection()"]
-    S3 --> S4["close_redis_connection()"]
-    S4 --> S5["close_postgres_connection()"]
-    S5 --> Exit(["Process exit"])
+    S3 --> S4["close_postgres_connection()"]
+    S4 --> Exit(["Process exit"])
 ```

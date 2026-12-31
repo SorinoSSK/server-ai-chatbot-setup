@@ -71,7 +71,7 @@ from typing import TYPE_CHECKING
 from ...config import settings
 from . import git_hosts
 from ..utils_agents import agent_tools
-from ..utils_redis.database import mark_task_complete
+from ..utils_postgres.active_task import mark_task_complete
 
 if TYPE_CHECKING:
     from ..utils_queue.queue import RabbitMQPublisher

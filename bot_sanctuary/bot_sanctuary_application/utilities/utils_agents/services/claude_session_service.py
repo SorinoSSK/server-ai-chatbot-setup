@@ -7,6 +7,7 @@
 # Features    :
 #   - start_claude_session_service()/stop_claude_session_service() - lifecycle for this platform's own thread and event loop.
 #   - query_via_service() - runs one turn against a session_dir's persistent client, synchronously from any caller's own thread.
+#   - context_usage_via_service() - reads a session_dir's current context window usage, without sending a message.
 #   - destroy_session()/destroy_sessions_under() - disconnects and discards one or more clients by registry key.
 #
 # Notes       :
@@ -32,7 +33,7 @@ import concurrent.futures
 
 from pathlib import Path
 
-from claude_agent_sdk import AssistantMessage, ClaudeAgentOptions, ClaudeSDKClient, ResultMessage, TextBlock, ToolResultBlock, ToolUseBlock
+from claude_agent_sdk import AssistantMessage, ClaudeAgentOptions, ClaudeSDKClient, ContextUsageResponse, ResultMessage, SystemMessage, TextBlock, ToolResultBlock, ToolUseBlock
 
 from ....config import AgentPersona, settings
 from ..agent_persona import parse_agent
@@ -175,7 +176,8 @@ async def _get_or_create_entry(session_dir: Path) -> _ClientEntry:
             entry = None
 
         if entry is None:
-            options = ClaudeAgentOptions(system_prompt=agent.body, tools=agent.tools, allowed_tools=agent.tools, model=agent.model, cwd=str(session_dir))
+            # Keeps the conversation in memory only, so compaction does not need to write to ~/.claude.
+            options = ClaudeAgentOptions(system_prompt=agent.body, tools=agent.tools, allowed_tools=agent.tools, model=agent.model, cwd=str(session_dir), extra_args={"no-session-persistence": None})
             client = ClaudeSDKClient(options=options)
             await client.connect()
             entry = _ClientEntry(client, agent)
@@ -197,7 +199,7 @@ async def _run_turn(session_dir: Path, prompt: str) -> str | None:
 
     Returns:
         str | None:
-            The assistant's concatenated text reply, or None if no text block was returned or the call failed.
+            The assistant's concatenated text reply, settings.CLAUDE_COMPACTED if the session was compacted without a reply, or None if no text block was returned or the call failed.
 
     Notes:
         - Serialised per-client for the whole query/response cycle, so two turns never overlap on one client.
@@ -209,6 +211,7 @@ async def _run_turn(session_dir: Path, prompt: str) -> str | None:
         async with entry.lock:
             await entry.client.query(prompt)
             reply_parts = []
+            compacted = False
             async for message in entry.client.receive_response():
                 if isinstance(message, AssistantMessage):
                     for block in message.content:
@@ -218,17 +221,46 @@ async def _run_turn(session_dir: Path, prompt: str) -> str | None:
                             logger.info(f"Claude tool_use: name={block.name!r} input={block.input} session_dir={session_dir}")
                         elif isinstance(block, ToolResultBlock):
                             logger.info(f"Claude tool_result: tool_use_id={block.tool_use_id} is_error={block.is_error} content={block.content} session_dir={session_dir}")
+                elif isinstance(message, SystemMessage) and message.subtype == "compact_boundary":
+                    compacted = True
+                    logger.info(f"Claude compacted its session: {message.data.get('compact_metadata')} session_dir={session_dir}")
                 elif isinstance(message, ResultMessage):
                     logger.info(
                         f"Claude session service ResultMessage: session_id={message.session_id} "
                         f"num_turns={message.num_turns} is_error={message.is_error} usage={message.usage} session_dir={session_dir}"
                     )
 
-            return "".join(reply_parts) or None
+            return "".join(reply_parts) or (settings.CLAUDE_COMPACTED if compacted else None)
     except Exception:
         logger.exception(f"Persistent Claude client for session_dir={session_dir} failed - dropping it so the next turn starts a fresh connection instead of reusing a possibly-broken one.")
         await _drop_entry(session_dir)
         return None
+
+async def _read_context_usage(session_dir: Path) -> ContextUsageResponse | None:
+    """
+    Reads the context window usage of session_dir's own persistent Claude client, if it has one.
+
+    Args:
+        session_dir (Path):
+            The generation directory identifying which persistent client to read.
+
+    Returns:
+        ContextUsageResponse | None:
+            The client's current context window usage, or None if session_dir has no client.
+
+    Notes:
+        - Never creates a client.
+        - Waits for the client's current turn to finish.
+    """
+    registry_lock = _get_registry_lock()
+    async with registry_lock:
+        entry = _clients.get(str(session_dir))
+
+    if entry is None:
+        return None
+    else:
+        async with entry.lock:
+            return await entry.client.get_context_usage()
 
 async def _disconnect_all() -> None:
     """
@@ -296,6 +328,40 @@ def query_via_service(session_dir: Path, prompt: str, timeout: float = settings.
             return None
         except Exception:
             logger.exception(f"Claude session service call for session_dir={session_dir} raised unexpectedly.")
+            return None
+
+def context_usage_via_service(session_dir: Path, timeout: float = settings.AGENT_SHUTDOWN_TIMEOUT_SECONDS) -> ContextUsageResponse | None:
+    """
+    Reads the context window usage of session_dir's own persistent Claude session, from any calling thread.
+
+    Args:
+        session_dir (Path):
+            The generation directory identifying which persistent client to read.
+
+        timeout (float):
+            Maximum seconds to wait for the usage before abandoning this call.
+
+    Returns:
+        ContextUsageResponse | None:
+            The session's current context window usage, or None if the service isn't running, session_dir has no client, the call timed out, or it failed.
+
+    Notes:
+        - A timeout or failure leaves the client in place, so the conversation is kept.
+        - Never raises - every failure path is logged and returns None instead.
+    """
+    if _loop is None:
+        logger.error("Claude session service has not been started - cannot read context usage.")
+        return None
+    else:
+        future = asyncio.run_coroutine_threadsafe(_read_context_usage(session_dir), _loop)
+        try:
+            return future.result(timeout=timeout)
+        except concurrent.futures.TimeoutError:
+            future.cancel()
+            logger.error(f"Reading context usage for session_dir={session_dir} exceeded {timeout}s - abandoning it.")
+            return None
+        except Exception:
+            logger.exception(f"Failed to read context usage for session_dir={session_dir}.")
             return None
 
 def destroy_session(session_dir: Path) -> None:
