@@ -7,7 +7,8 @@
 # Features    :
 #   - Long-polls the Telegram Bot API for new updates (messages, button presses, poll answers, etc.)
 #   - Resolves incoming photo/video/document to a fetchable URL. Media with a non-blank caption is accepted straight away as a task input (caption = text); media without one is staged as a pending draft until an instruction (text) arrives, or the draft times out.
-#   - Detects the global-reset admin command ("${BOT_NAME} refresh yourself", from a chat_id in SESSION_RESET_ALLOWED_CHAT_IDS) on a plain text message and pushes a session_clear_request instead of a normal task - see _is_reset_command()/_handle_reset_command().
+#   - Detects the global-reset admin command ("${BOT_NAME} refresh yourself", from a chat_id in SESSION_RESET_ALLOWED_CHAT_IDS) on a plain text message and pushes a session_clear_request instead of a normal task - see _is_reset_command()/_handle_system_command().
+#   - Detects the summarise command ("${BOT_NAME} gather thoughts", from any allowed chat) on a plain text message, even while a draft is pending, and pushes a session_compact_request - see _is_summarise_command()/_handle_system_command().
 #
 # Notes       :
 #   - Uses Telegram's getUpdates long polling method, not webhooks.
@@ -31,14 +32,14 @@ import requests
 from psycopg2 import OperationalError
 from psycopg2.errors import ForeignKeyViolation
 
-from ...config import settings
+from ...config import SystemCommand, settings
 from ..utilities import ShutdownSignal
 from ..utils_gatekeeper.gatekeeper import track_unauthorised_access
 from ..utils_postgres.user_session import insert_session, get_chat_by_session
 from ..utils_postgres.user_task import insert_task, delete_task
 from ..utils_postgres.user_draft import insert_draft, get_draft, delete_draft
 from ..utils_queue.queue import queue_push_task
-from ..utils_session.session_reset_handler import push_session_clear_request
+from ..utils_session.session_reset_handler import push_system_command
 from .gateway_outbound import send_message, log_sanitised_exception
 from .utilities.typing_indicator import start_typing
 from .utilities.image_draft_handler import (
@@ -288,6 +289,29 @@ def _ask_to_repeat(chat_id: int) -> None:
         f"Could you repeat that, please?"
     )
 
+def _matches_command(text: str, phrase: str) -> bool:
+    """
+    Checks whether text is the literal command "${BOT_NAME} <phrase>".
+
+    Args:
+        text (str)
+
+        phrase (str):
+            The command phrase that follows the bot's name.
+
+    Returns:
+        bool:
+            True if text, once normalised, exactly matches the normalised command; otherwise False.
+
+    Notes:
+        - Case-insensitive, with leading/trailing whitespace stripped and internal runs of whitespace collapsed - not a substring match, the normalised text must equal the normalised command in full.
+        - Both sides of the comparison go through the identical normalisation, so a stray whitespace character in settings.TELEGRAM_BOT_NAME's configured value cannot silently make this function stop matching.
+        - settings.TELEGRAM_BOT_NAME is read at call time, not cached at import - consistent with every other persona-name string in this codebase.
+    """
+    normalised_text = " ".join(text.split()).lower()
+    normalised_command = " ".join(f"{settings.TELEGRAM_BOT_NAME} {phrase}".split()).lower()
+    return normalised_text == normalised_command
+
 def _is_reset_command(text: str) -> bool:
     """
     Checks whether text is the literal global-reset admin command - "${BOT_NAME} refresh yourself".
@@ -297,32 +321,47 @@ def _is_reset_command(text: str) -> bool:
 
     Returns:
         bool:
-            True if text, once normalised, exactly matches the normalised command phrase; otherwise False.
+            True if text matches the command; otherwise False.
 
     Notes:
-        - Case-insensitive, with leading/trailing whitespace stripped and internal runs of whitespace collapsed - not a substring match, the normalised text must equal the normalised phrase in full.
-        - Both sides of the comparison go through the identical normalisation, so a stray whitespace character in settings.TELEGRAM_BOT_NAME's configured value cannot silently make this function stop matching.
-        - settings.TELEGRAM_BOT_NAME is read at call time, not cached at import - consistent with every other persona-name string in this codebase.
+        - See _matches_command() for how text is compared.
     """
-    normalised_text = " ".join(text.split()).lower()
-    normalised_command = " ".join(f"{settings.TELEGRAM_BOT_NAME} refresh yourself".split()).lower()
-    return normalised_text == normalised_command
+    return _matches_command(text, "refresh yourself")
 
-def _handle_reset_command(chat_id: int, session_id: str) -> None:
+def _is_summarise_command(text: str) -> bool:
     """
-    Handles the global-reset admin command - mints a real task_id (same as _push_task() would), then pushes a session_clear_request instead of a normal task payload.
+    Checks whether text is the literal summarise command - "${BOT_NAME} gather thoughts".
+
+    Args:
+        text (str)
+
+    Returns:
+        bool:
+            True if text matches the command; otherwise False.
+
+    Notes:
+        - See _matches_command() for how text is compared.
+    """
+    return _matches_command(text, "gather thoughts")
+
+def _handle_system_command(chat_id: int, session_id: str, command: SystemCommand) -> None:
+    """
+    Handles a system command - mints a real task_id (same as _push_task() would), then pushes the command instead of a normal task payload.
 
     Args:
         chat_id (int)
 
         session_id (str)
 
+        command (SystemCommand):
+            The command to handle.
+
     Returns:
         None
 
     Notes:
-        - Only ever called once chat_id is already confirmed whitelisted and the message text is already confirmed to match the command phrase exactly - see _is_reset_command()/_handle_update().
-        - No special-casing for the requesting admin's own chat/session beyond this point - its own eventual open task is swept and resolved identically to any other chat's, once the orchestrator's session_reset comes back.
+        - The caller confirms that the message text matches the command, and for a reset that chat_id is whitelisted - see _handle_update().
+        - A reset does not special-case the requesting admin's own chat/session beyond this point - its own eventual open task is swept and resolved identically to any other chat's, once the orchestrator's session_reset comes back.
         - Mirrors _push_task()'s own failure-handling shape (apology message on a failed mint/push), for consistency.
         - A failed push deletes the just-created task - without this, the task_id would otherwise linger open for this chat indefinitely, with nothing ever going to close it.
     """
@@ -332,14 +371,14 @@ def _handle_reset_command(chat_id: int, session_id: str) -> None:
         task_id = None
 
     if not task_id:
-        logger.error(f"Failed to create task for reset command from chat_id={chat_id}. Command dropped.")
+        logger.error(f"Failed to create task for {command.value} from chat_id={chat_id}. Command dropped.")
         send_message(
             chat_id,
             f"{settings.TELEGRAM_BOT_NAME} have been working hard and might be sick. "
             f"Could you check on {settings.TELEGRAM_BOT_NAME}?"
         )
-    elif not push_session_clear_request(task_id, session_id, chat_id):
-        logger.error(f"Failed to push session_clear_request for chat_id={chat_id} (task_id={task_id}). Deleting the task. Command dropped.")
+    elif not push_system_command(command, task_id, session_id, chat_id):
+        logger.error(f"Failed to push {command.value} for chat_id={chat_id} (task_id={task_id}). Deleting the task. Command dropped.")
         delete_task(task_id)
         send_message(
             chat_id,
@@ -348,7 +387,7 @@ def _handle_reset_command(chat_id: int, session_id: str) -> None:
         )
     else:
         start_typing(task_id, chat_id)
-        logger.info(f"Pushed session_clear_request task_id={task_id} for chat_id={chat_id} to the outbound queue.")
+        logger.info(f"Pushed {command.value} task_id={task_id} for chat_id={chat_id} to the outbound queue.")
 
 def _resolve_task_id(chat_id: int, session_id: str) -> str | None:
     """
@@ -561,7 +600,8 @@ def _handle_update(chat_id: int, user_id: int, update: dict) -> None:
         - Prunes _recent_media_groups on every update, not just album items.
         - callback_query updates are validated via validate_bot_callback() here, rather than falling through to the text branch (which would otherwise read them as empty-text).
         - Any purpose not otherwise handled above is pushed back onto the outbound queue as a button_press, against the same task_id the buttoned message was originally published on - mirrors utils_telegram/utilities/poll_response_handler.py::_push_poll_answer()'s existing task_id-reuse pattern for polls.
-        - The global-reset admin command (_is_reset_command()/_handle_reset_command(), CODE_TODO.md's Part 1) is only checked on a plain text message with no draft pending - never against a draft-finalising instruction. A draft's media always takes priority; the finalising text is only ever read as an instruction for that media, never as this command, even in the coincidental case where it happens to match the phrase exactly.
+        - The global-reset admin command (_is_reset_command()/_handle_system_command(), CODE_TODO.md's Part 1) is only checked on a plain text message with no draft pending - never against a draft-finalising instruction. A draft's media always takes priority; the finalising text is only ever read as an instruction for that media, never as this command, even in the coincidental case where it happens to match the phrase exactly.
+        - The summarise command (_is_summarise_command()) is checked before the draft on a plain text message, for every allowed chat. A pending draft stays pending.
     """
     session_id = _resolve_session_id(chat_id, user_id)
     if session_id is None:
@@ -647,7 +687,9 @@ def _handle_update(chat_id: int, user_id: int, update: dict) -> None:
                         return
             else:
                 text = message.get("text") or ""
-                if existing_draft:
+                if _is_summarise_command(text):
+                    _handle_system_command(chat_id, session_id, SystemCommand.SUMMARY)
+                elif existing_draft:
                     try:
                         delete_draft(session_id)
                     except OperationalError:
@@ -659,7 +701,7 @@ def _handle_update(chat_id: int, user_id: int, update: dict) -> None:
                     logger.info(f"Finalising {existing_draft.media_type} draft for chat_id={chat_id} into a task.")
                     _push_task(chat_id, session_id, text, **{_MEDIA_FIELD_NAMES[existing_draft.media_type]: existing_draft.media_url})
                 elif chat_id in settings.SESSION_RESET_ALLOWED_CHAT_IDS and _is_reset_command(text):
-                    _handle_reset_command(chat_id, session_id)
+                    _handle_system_command(chat_id, session_id, SystemCommand.RESET)
                 else:
                     _push_task(chat_id, session_id, text)
 

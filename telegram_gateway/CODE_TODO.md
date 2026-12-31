@@ -28,6 +28,7 @@ Condensed on 2026-12-28 from a longer record. Obsolete items were removed, and d
 | 14 | Captioned media sent straight away | 🟡 Ongoing | Live test (TG-01) |
 | 15 | Postgres and `workspace_id` | 🟡 Ongoing | Create the tables (TG-14) |
 | 16 | Start-up and shutdown concerns | 🟡 Ongoing | Publish retry (TG-20) |
+| 17 | "Gather thoughts" command | 🟡 Ongoing | Live test (TG-23) |
 
 **Action list: P1 and P2 items, highest priority first.**
 
@@ -45,6 +46,7 @@ Condensed on 2026-12-28 from a longer record. Obsolete items were removed, and d
 | TG-12 | P2 | BUILD | Write the 9 gateway key behaviours on Postgres and stop using Redis (blocked by TG-14, switch-over also by `bot_sanctuary` BS-47) | 15 |
 | TG-11 | P2 | BUILD | A permanent `workspace_id` per chat (blocked by TG-12 and `bot_sanctuary` BS-33) | 15 |
 | TG-20 | P2 | BUILD | Retry a publish when RabbitMQ's host name cannot be found | 16 |
+| TG-23 | P2 | TEST | The "gather thoughts" command on a live bot (blocked by the `bot_sanctuary` side) | 17 |
 
 P3 items are listed only in their own sections.
 
@@ -485,7 +487,7 @@ Nine Redis keys become six tables, because `pending_retry` is dropped and the tw
   - 🟢 3.1.7 `generate_session()` and `_get_or_create_session()` are removed. Button presses, poll events and `delivery_failed` then used `get_session_by_task()`, and since step 3.3 they use the session the message was sent for. A button pressed by someone else in a group therefore still reaches the right one.
   - 🟢 3.1.8 Clear the draft and the open polls during a reset. Done on 2026-12-30. You decided on 2026-12-30 that this waits until both are in Postgres (steps 3.5 to 3.7). `reset_session()` did this in Redis. The draft part is done since 2026-12-30: a draft is deleted with its session, in an immediate, waiting or forced reset, and its timer is stopped. `_apply_session_reset()` closes the session's open polls before it deletes the session, so every kind of reset does it, and the separate closing in the forced and `bot_started` resets was removed. No answer is sent for them. Known limit: a poll sent while the reset is being applied can lose its row before it is closed, and then stays open on Telegram with its answers ignored. Tasks opened before the restart are not in Postgres and their replies are dropped, so restart with no open tasks.
 - 🟢 **Step 3.2** `task:<task_id>` → `gateway_tasks`. Create a task for the chat's session, look it up, and delete it when finished. It expires after 24 hours. Functions: `create_task_mapping()`, `get_task_mapping()` and `delete_task_mapping()` were removed on 2026-12-30 and replaced by `insert_task()`, `get_chat_id()` and `delete_task()` in `utils_postgres/user_task.py`.
-  - 🟢 3.2.1 Insert the task for an existing session, with an expiry of 24 hours. `_push_task()` and `_handle_reset_command()` do this with the session from `_handle_update()`. If a reset removes the session in between, or Postgres cannot be reached, the user is told the bot is gathering its thoughts and to get back in a while. The reset command keeps the "might be sick" reply.
+  - 🟢 3.2.1 Insert the task for an existing session, with an expiry of 24 hours. `_push_task()` and `_handle_system_command()` do this with the session from `_handle_update()`. If a reset removes the session in between, or Postgres cannot be reached, the user is told the bot is gathering its thoughts and to get back in a while. The reset command keeps the "might be sick" reply.
   - 🟢 3.2.2 Every insert creates a new task, because Postgres generates the ID. Treating a repeated ID as success was dropped with it on 2026-12-30, because the application no longer supplies an ID that could repeat. If the connection drops just as a task is saved, the retry (step 1.8) creates a second one, and the first stays unused until it expires after 24 hours. A reset could wait for it.
   - 🟢 3.2.6 `insert_task()` returns `None` if the session is waiting to be reset, as you asked on 2026-12-30, so new messages no longer prolong the wait. It locks the session while it checks, so a task cannot be saved just after the session is marked. The user gets the same replies as in 3.2.1. The mark goes when the reset deletes the session (3.1.4), and the next message creates a new one.
   - 🟢 3.2.3 Look up by task ID, ignoring expired rows, and return the `chat_id` through its session. The reset still needs this to find the chat that asked for it. Replies find their chat through the session instead (step 3.3).
@@ -654,3 +656,30 @@ The full plan is in `bot_sanctuary/CODE_TODO.md` section 20. The gateway takes p
 
 **Still open**
 - 🔴 **P2 · BUILD** [TG-20] If the RabbitMQ container is stopped while the application runs, its host name cannot be found. `queue_push_task()` does not catch that error (`socket.gaierror`), so the publish fails at once instead of being retried. Found while working on concern 4 and left out because it is outside it.
+
+---
+
+## 17. "Gather thoughts" command
+
+**Status:** 🟡 Ongoing
+
+**In short:** Any allowed user can send "<bot's name> gather thoughts" to have their own conversation summarised and then carry on. The gateway side is built, but `bot_sanctuary` does not support the request yet.
+
+**What was done (2026-12-31)**
+- `_is_summarise_command()` in `gateway_inbound.py` recognises the phrase, and `_handle_update()` then sends a `session_compact_request`.
+- The comparison moved from `_is_reset_command()` into `_matches_command()`, which both commands use. "Refresh yourself" is recognised exactly as before.
+- `_handle_reset_command()` became `_handle_system_command()`, and `push_session_clear_request()` became `push_system_command()`. Both take the command, so a reset and a summary share the same task creation and failure handling.
+- The command is a `SystemCommand` from `config.py`, not a string, as you asked. The value of `RESET` and `SUMMARY` is the message type sent, `session_clear_request` and `session_compact_request`.
+
+**Behaviour**
+- The message must match the whole phrase, ignoring case and extra spaces.
+- It works in every allowed chat, without an administrator check, and also while a draft is waiting. The draft is kept and still waits for its instruction. The command is not recognised in a caption.
+
+**Why**
+- You asked for the command to work whether or not a draft is waiting, so it is checked before the draft, unlike "refresh yourself".
+- One shared comparison keeps both commands consistent, including the handling of stray spaces in the configured bot name (CCR-024).
+- The conversation is summarised, not cleared, so the rule that no chat can reset only itself (section 1) still holds.
+
+**Still open**
+- 🔴 **P2 · TEST** [TG-23] Test the command on the live bot, with and without a draft waiting. `bot_sanctuary` must support `session_compact_request` first, because it would otherwise treat it as an empty message. Do not restart the gateway with this code before then.
+- 🔴 **P2 · TEST** Unverified: that Claude's `/compact` works in the `bot_sanctuary` container. It failed on 2026-12-31 because `bot_directory/claude` belongs to `root` and the application cannot write to it.

@@ -237,7 +237,7 @@ Redis holds a single key, `tier2_alert_armed` (`1` or `0`, no expiry), which say
 | TELEGRAM_POLL_ANONYMOUS | Whether polls are sent anonymously (not caller-configurable elsewhere - answers must be attributable). |
 | POLL_TIMEOUT_SECONDS | How long a poll awaits its first answer before closing unanswered. |
 | POLL_DEBOUNCE_INITIAL_SECONDS | Debounce window after a poll's first answer. |
-| POLL_DEBOUNCE_SUBSEQUENT_SECONDS | Shortened debounce window after every further answer. |
+| POLL_DEBOUNCE_SUBSEQUENT_SECONDS | Debounce window after every further answer. |
 | POLL_GLOBAL_CAP_SECONDS | Hard ceiling on a poll's total open time from creation, regardless of debounce resets. |
 | POLL_MAPPING_TTL_SECONDS | How long a poll is kept in PostgreSQL after it was sent or last answered, beyond the global cap. |
 
@@ -342,7 +342,7 @@ Unrelated chat messages **do not** interact with an open poll at all - the bot i
 Each poll goes through two phases, governed by one timer:
 
 - **Awaiting first answer** (`POLL_TIMEOUT_SECONDS`, 5 min by default): if nobody answers in time, the poll is closed with a chat message and a `poll_timed_out` event (see below) is pushed instead of an answer.
-- **Debouncing**, once answered (`POLL_DEBOUNCE_INITIAL_SECONDS`, 2 min by default, shortened to `POLL_DEBOUNCE_SUBSEQUENT_SECONDS`, 1 min, on every further answer): waits for the responder to stop changing their answer before compiling and pushing the latest one - capped overall by `POLL_GLOBAL_CAP_SECONDS` (8 min by default, comfortably under Telegram's own 10 min native poll auto-close ceiling) from poll creation, regardless of how many times debouncing resets. No chat message is sent on this path - an answer was already collected, so there's nothing to apologise for.
+- **Debouncing**, once answered (`POLL_DEBOUNCE_INITIAL_SECONDS`, 3 seconds by default, then `POLL_DEBOUNCE_SUBSEQUENT_SECONDS`, 2 seconds, on every further answer): waits for the responder to stop changing their answer before compiling and pushing the latest one - capped overall by `POLL_GLOBAL_CAP_SECONDS` (8 min by default, comfortably under Telegram's own 10 min native poll auto-close ceiling) from poll creation, regardless of how many times debouncing resets. No chat message is sent on this path - an answer was already collected, so there's nothing to apologise for.
 
 Whether a closure pushes a `poll_answer` or a `poll_timed_out` event depends solely on whether the poll was ever answered, not on why it's closing - a natural debounce expiry, the global cap being reached mid-debounce, and a startup orphan-sweep closure (see below) all resolve identically.
 
@@ -433,7 +433,7 @@ Pushed once a send succeeds again after a `gateway_alert` was fired - the counte
 
 #### `session_clear_request`
 
-Pushed the moment a whitelisted admin's in-chat command (the literal text `"${TELEGRAM_BOT_NAME} refresh yourself"`, matched case-insensitively with whitespace normalised) is detected - requests that the orchestrator begin a global session reset. See `utils_telegram/gateway_inbound.py`, `utils_session/session_reset_handler.py::push_session_clear_request()`.
+Pushed the moment a whitelisted admin's in-chat command (the literal text `"${TELEGRAM_BOT_NAME} refresh yourself"`, matched case-insensitively with whitespace normalised) is detected - requests that the orchestrator begin a global session reset. See `utils_telegram/gateway_inbound.py`, `utils_session/session_reset_handler.py::push_system_command()`.
 
 ```json
 {"task_id": "...", "session_id": "...", "type": "session_clear_request"}

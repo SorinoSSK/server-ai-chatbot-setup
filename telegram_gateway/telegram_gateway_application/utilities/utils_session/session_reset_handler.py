@@ -9,7 +9,7 @@
 #   - Crash-resilient tracking of a reset that is still owed, surviving a gateway restart.
 #   - A bounded wait ceiling that force-applies a reset if its task never completes on its own.
 #   - Orchestrator acknowledgement and chat-facing notification once a reset actually takes effect.
-#   - Outbound request for an admin-triggered global session reset, and reconciliation once the orchestrator confirms it has restarted.
+#   - Outbound request for a system command (global session reset or session summary), and reconciliation once the orchestrator confirms it has restarted.
 #
 # Notes       :
 #   - Execution authority for triggering a reset belongs to the orchestrator, not this gateway - this module only carries out a reset instruction already decided upstream.
@@ -24,7 +24,7 @@ import threading
 
 from psycopg2 import OperationalError
 
-from ...config import ChatUser, settings
+from ...config import ChatUser, SystemCommand, settings
 from ..utilities import application_time
 from ..utils_postgres.persistent import get_session_reset_trigger, update_session_reset_trigger, clear_session_reset_trigger
 from ..utils_postgres.user_poll import get_session_polls
@@ -83,19 +83,22 @@ def _push_session_cleared(chat_id: int, session_id: str) -> bool:
         logger.info(f"Pushed session_cleared event for chat_id={chat_id} (session_id={session_id}).")
         return True
 
-def push_session_clear_request(task_id: str, session_id: str, chat_id: int) -> bool:
+def push_system_command(command: SystemCommand, task_id: str, session_id: str, chat_id: int) -> bool:
     """
-    Pushes a session_clear_request event - the admin-triggered request for the orchestrator to begin a global session reset.
+    Pushes a system command event - a request for the orchestrator to reset every session, or to summarise the requesting one.
 
     Args:
+        command (SystemCommand):
+            The command to send - its value is the payload's type.
+
         task_id (str):
-            The task_id minted for the triggering admin command - see utils_telegram/gateway_inbound.py. Echoed back on the orchestrator's own session_reset once accepted.
+            The task_id minted for the triggering command - see utils_telegram/gateway_inbound.py. For a reset, echoed back on the orchestrator's own session_reset once accepted.
 
         session_id (str):
-            The requesting session - echoed back if the orchestrator rejects the request.
+            The requesting session.
 
         chat_id (int):
-            The requesting admin's chat_id - used only in this function's own log lines, not part of the outbound payload.
+            The requesting chat - used only in this function's own log lines, not part of the outbound payload.
 
     Returns:
         bool:
@@ -103,21 +106,21 @@ def push_session_clear_request(task_id: str, session_id: str, chat_id: int) -> b
 
     Notes:
         - chat_id is intentionally excluded from the payload, keeping the orchestrator identity-blind - see README.md's Design Decisions.
-        - Public, unlike _push_session_cleared() above - called from utils_telegram/gateway_inbound.py once the admin command is detected.
+        - Public, unlike _push_session_cleared() above - called from utils_telegram/gateway_inbound.py once a command is detected.
     """
     from ..utils_queue.queue import queue_push_task
 
     payload = {
         "task_id": task_id,
         "session_id": session_id,
-        "type": "session_clear_request"
+        "type": command.value
     }
 
     if not queue_push_task(payload):
-        logger.error(f"Failed to push session_clear_request for chat_id={chat_id} (task_id={task_id}) to RabbitMQ. Request dropped.")
+        logger.error(f"Failed to push {command.value} for chat_id={chat_id} (task_id={task_id}) to RabbitMQ. Request dropped.")
         return False
     else:
-        logger.info(f"Pushed session_clear_request for chat_id={chat_id} (task_id={task_id}).")
+        logger.info(f"Pushed {command.value} for chat_id={chat_id} (task_id={task_id}).")
         return True
 
 def _send_reset_notice(chat_id: int) -> None:

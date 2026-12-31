@@ -7,6 +7,7 @@
 # Features    :
 #   - Application configuration
 #   - ChatUser, the chat and user a session or task belongs to
+#   - SystemCommand, the commands sent to the orchestrator
 #
 # =============================================================================
 # I M P O R T   H E A D E R
@@ -14,6 +15,7 @@
 import os
 
 from dataclasses import dataclass
+from enum import Enum
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -87,6 +89,20 @@ class Poll:
     task_id: str
     message_id: int
     option_ids: list[int]
+
+class SystemCommand(Enum):
+    """
+    A command sent to the orchestrator, with its message type as the value.
+
+    Attributes:
+        RESET:
+            Resets every session.
+
+        SUMMARY:
+            Summarises the requesting session.
+    """
+    RESET = "session_clear_request"
+    SUMMARY = "session_compact_request"
 
 class Settings:
     """
@@ -185,11 +201,11 @@ class Settings:
         # Two phases per poll, governed by one in-memory timer:
         #   - AWAITING FIRST ANSWER (POLL_TIMEOUT_SECONDS): closes with a chat message if nobody answers in time.
         #     No queue push.
-        #   - DEBOUNCING (POLL_DEBOUNCE_INITIAL_SECONDS, shortened to POLL_DEBOUNCE_SUBSEQUENT_SECONDS on every further answer): once answered, compiles and pushes the latest answer once things go quiet - capped overall by POLL_GLOBAL_CAP_SECONDS from poll creation, regardless of how many times debouncing resets.
+        #   - DEBOUNCING (POLL_DEBOUNCE_INITIAL_SECONDS, then POLL_DEBOUNCE_SUBSEQUENT_SECONDS on every further answer): once answered, compiles and pushes the latest answer once things go quiet - capped overall by POLL_GLOBAL_CAP_SECONDS from poll creation, regardless of how many times debouncing resets.
         DEFAULT_TELEGRAM_POLL_ANONYMOUS                         = False
         DEFAULT_POLL_TIMEOUT_SECONDS                            = 300  # 5 min hard cap while awaiting a first answer
-        DEFAULT_POLL_DEBOUNCE_INITIAL_SECONDS                   = 10   # 10 sec debounce after the first answer
-        DEFAULT_POLL_DEBOUNCE_SUBSEQUENT_SECONDS                = 10   # 10 sec debounce after every answer thereafter
+        DEFAULT_POLL_DEBOUNCE_INITIAL_SECONDS                   = 3    # 3 sec debounce after the first answer
+        DEFAULT_POLL_DEBOUNCE_SUBSEQUENT_SECONDS                = 2    # 2 sec debounce after every answer thereafter
         DEFAULT_POLL_GLOBAL_CAP_SECONDS                         = 480  # 8 min hard ceiling from poll creation (Telegram's own open_period/close_date maxes at 600s)
         DEFAULT_POLL_MAPPING_TTL_SECONDS                        = 600  # how long a poll is kept in PostgreSQL, slightly beyond the hard cap
         self.TELEGRAM_POLL_ANONYMOUS                            = get_env_bool("TELEGRAM_POLL_ANONYMOUS", DEFAULT_TELEGRAM_POLL_ANONYMOUS)

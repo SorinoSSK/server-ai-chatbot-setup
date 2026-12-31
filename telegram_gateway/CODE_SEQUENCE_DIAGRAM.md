@@ -610,7 +610,7 @@ sequenceDiagram
                 User->>TG: changes selection
                 TG-->>PollLoop: poll_answer update
                 PollLoop->>Postgres: update_poll_answer(poll_id, option_ids)
-                PollLoop->>PollLoop: reset debounce deadline (shorter subsequent window)
+                PollLoop->>PollLoop: reset debounce deadline (subsequent window)
             else debounce settles / global cap reached
                 PollLoop->>Postgres: get_poll(poll_id)
                 PollLoop->>TG: stopPoll(chat_id, message_id)
@@ -697,7 +697,7 @@ sequenceDiagram
 sequenceDiagram
     participant Admin as Whitelisted chat
     participant TG as Telegram Bot API
-    participant Gateway as gateway_inbound (_handle_reset_command)
+    participant Gateway as gateway_inbound (_handle_system_command)
     participant Postgres
     participant MQ as RabbitMQ
     participant Orchestrator
