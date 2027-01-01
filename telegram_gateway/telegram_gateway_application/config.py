@@ -228,6 +228,12 @@ class Settings:
             if chat_id.strip().lstrip("-").isdigit()
         }
 
+        # Chat Commands (see utils_telegram/gateway_inbound.py)
+        # Fixed text, not environment-driven. A message must match one in full to be read as a command.
+        self.COMMAND_HELP                                       = "/help"
+        self.COMMAND_RESET                                      = f"{self.TELEGRAM_BOT_NAME} refresh yourself"
+        self.COMMAND_SUMMARY                                    = f"{self.TELEGRAM_BOT_NAME} gather thoughts"
+
         # Session Reset (see utils_session/session_reset_handler.py)
         # Whitelist of chat IDs allowed to trigger a session_reset. Same pattern as TELEGRAM_ALLOWED_CHAT_IDS above.
         DEFAULT_SESSION_RESET_ALLOWED_CHAT_IDS = ""

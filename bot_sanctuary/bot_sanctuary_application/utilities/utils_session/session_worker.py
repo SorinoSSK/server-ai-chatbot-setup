@@ -74,9 +74,6 @@ _session_reset_schedule_thread: threading.Thread | None = None
 _session_summary_schedule_stop_event = threading.Event()
 _session_summary_schedule_thread: threading.Thread | None = None
 
-# Inbox item type for the timed summary. Only ever queued by this application itself.
-_TIMED_SUMMARY_TYPE = "timed_summary"
-
 # =============================================================================
 
 def get_or_create_session_worker(session_id: str) -> "SessionWorker":
@@ -828,7 +825,7 @@ class SessionWorker:
             - Not recorded as a task, so a summary lost to a crash is not re-run.
         """
         try:
-            self.inbox.put_nowait([{"type": _TIMED_SUMMARY_TYPE}])
+            self.inbox.put_nowait([{"type": settings.TIMED_SUMMARY_TYPE}])
         except queue.Full:
             logger.warning(f"Session inbox full (session_id={self.session_id}) - skipped its timed summary.")
             return False
@@ -941,13 +938,13 @@ class SessionWorker:
         """
         batch = []
         for item in items:
-            if item.get("type") not in ("session_compact_request", _TIMED_SUMMARY_TYPE):
+            if item.get("type") not in ("session_compact_request", settings.TIMED_SUMMARY_TYPE):
                 batch.append(item)
             else:
                 if batch:
                     self._process_batch(batch)
                     batch = []
-                if item["type"] == _TIMED_SUMMARY_TYPE:
+                if item["type"] == settings.TIMED_SUMMARY_TYPE:
                     self._run_timed_summary()
                 else:
                     call_dispatch_handler.execute_session_compact(self._publisher, self.session_id, item["task_id"], self.session_dir)

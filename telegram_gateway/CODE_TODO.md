@@ -29,6 +29,7 @@ Condensed on 2026-12-28 from a longer record. Obsolete items were removed, and d
 | 15 | Postgres and `workspace_id` | 🟡 Ongoing | Test the live gateway without Redis (TG-12) |
 | 16 | Start-up and shutdown concerns | 🟡 Ongoing | Publish retry (TG-20) |
 | 17 | "Gather thoughts" command | 🟡 Ongoing | Live test (TG-23) |
+| 18 | "/help" command | 🟡 Ongoing | Live test (TG-24) |
 
 **Action list: P1 and P2 items, highest priority first.**
 
@@ -46,6 +47,7 @@ Condensed on 2026-12-28 from a longer record. Obsolete items were removed, and d
 | TG-11 | P2 | BUILD | A permanent `workspace_id` per chat (blocked by TG-12 and `bot_sanctuary` BS-33) | 15 |
 | TG-20 | P2 | BUILD | Retry a publish when RabbitMQ's host name cannot be found | 16 |
 | TG-23 | P2 | TEST | The "gather thoughts" command on a live bot | 17 |
+| TG-24 | P2 | TEST | "/help" and its buttons on a live bot | 18 |
 
 P3 items are listed only in their own sections.
 
@@ -679,3 +681,28 @@ The full plan is in `bot_sanctuary/CODE_TODO.md` section 20. The gateway takes p
 
 **Still open**
 - 🟡 **P2 · TEST** [TG-23] Test the command on the live bot while a draft is waiting, and from a chat that is not an administrator's. It worked on 2026-12-31 as a normal message.
+
+---
+
+## 18. "/help" command
+
+**Status:** 🟡 Ongoing
+
+**In short:** Any allowed user can send "/help" to get one button for each command they can use. Pressing a button sends that command.
+
+**What was done (2027-01-01)**
+- The text of all three commands moved to `config.py` as `COMMAND_HELP`, `COMMAND_RESET` and `COMMAND_SUMMARY`. They are fixed text, not environment variables. `_matches_command()` now compares against the full command.
+- `_is_help_command()` recognises the command, `_get_available_commands()` lists what the chat can use, and `_handle_help_command()` sends the buttons.
+
+**Behaviour**
+- The message must be "/help" and nothing else, ignoring case and surrounding spaces. Anything longer is treated as normal text.
+- Every allowed chat sees "gather thoughts". Only a chat in `SESSION_RESET_ALLOWED_CHAT_IDS` sees "refresh yourself".
+- It works while a draft is waiting, and the draft is kept. "Refresh yourself" is then left out, because its text would be taken as the draft's instruction (section 1).
+- The gateway answers by itself. No task is created, and nothing is sent to `bot_sanctuary`.
+
+**Why**
+- The buttons are a Telegram reply keyboard, which sends the button's text as the user's own message, as you asked. A press is therefore handled as if it had been typed, and the permission is checked again when it arrives.
+- Inline buttons, as used for drafts (section 4), were not chosen. They do not post a message in the chat, would need their own handling for each command, and stop working after an hour or a restart.
+
+**Still open**
+- 🔴 **P2 · TEST** [TG-24] Test "/help" on the live bot, from an administrator's chat and from another chat, and press each button. Refreshing clears every chat. Tested so far only with Telegram, PostgreSQL and RabbitMQ replaced by stubs.

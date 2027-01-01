@@ -376,6 +376,8 @@ class Settings:
         # The timed summary skips a session whose context window usage is below this many tokens.
         DEFAULT_SESSION_SUMMARY_MIN_TOKENS                      = 15000
         self.SESSION_SUMMARY_MIN_TOKENS                         = get_env_int("SESSION_SUMMARY_MIN_TOKENS", DEFAULT_SESSION_SUMMARY_MIN_TOKENS)
+        # Inbox item type for the timed summary. Fixed identifier, not environment-driven, and only ever queued by this application itself.
+        self.TIMED_SUMMARY_TYPE                                 = "timed_summary"
 
         # Postgres Connection
         DEFAULT_DB_HOST                                         = "chatbot-postgres"

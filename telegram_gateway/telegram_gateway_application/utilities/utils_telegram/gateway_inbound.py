@@ -9,6 +9,7 @@
 #   - Resolves incoming photo/video/document to a fetchable URL. Media with a non-blank caption is accepted straight away as a task input (caption = text); media without one is staged as a pending draft until an instruction (text) arrives, or the draft times out.
 #   - Detects the global-reset admin command ("${BOT_NAME} refresh yourself", from a chat_id in SESSION_RESET_ALLOWED_CHAT_IDS) on a plain text message and pushes a session_clear_request instead of a normal task - see _is_reset_command()/_handle_system_command().
 #   - Detects the summarise command ("${BOT_NAME} gather thoughts", from any allowed chat) on a plain text message, even while a draft is pending, and pushes a session_compact_request - see _is_summarise_command()/_handle_system_command().
+#   - Answers the help command ("/help", from any allowed chat) with one button for each command that chat can use - see _is_help_command()/_handle_help_command().
 #
 # Notes       :
 #   - Uses Telegram's getUpdates long polling method, not webhooks.
@@ -289,15 +290,15 @@ def _ask_to_repeat(chat_id: int) -> None:
         f"Could you repeat that, please?"
     )
 
-def _matches_command(text: str, phrase: str) -> bool:
+def _matches_command(text: str, command: str) -> bool:
     """
-    Checks whether text is the literal command "${BOT_NAME} <phrase>".
+    Checks whether text is the given command and nothing else.
 
     Args:
         text (str)
 
-        phrase (str):
-            The command phrase that follows the bot's name.
+        command (str):
+            The full command text - see the Chat Commands in config.py.
 
     Returns:
         bool:
@@ -306,10 +307,9 @@ def _matches_command(text: str, phrase: str) -> bool:
     Notes:
         - Case-insensitive, with leading/trailing whitespace stripped and internal runs of whitespace collapsed - not a substring match, the normalised text must equal the normalised command in full.
         - Both sides of the comparison go through the identical normalisation, so a stray whitespace character in settings.TELEGRAM_BOT_NAME's configured value cannot silently make this function stop matching.
-        - settings.TELEGRAM_BOT_NAME is read at call time, not cached at import - consistent with every other persona-name string in this codebase.
     """
     normalised_text = " ".join(text.split()).lower()
-    normalised_command = " ".join(f"{settings.TELEGRAM_BOT_NAME} {phrase}".split()).lower()
+    normalised_command = " ".join(command.split()).lower()
     return normalised_text == normalised_command
 
 def _is_reset_command(text: str) -> bool:
@@ -326,7 +326,7 @@ def _is_reset_command(text: str) -> bool:
     Notes:
         - See _matches_command() for how text is compared.
     """
-    return _matches_command(text, "refresh yourself")
+    return _matches_command(text, settings.COMMAND_RESET)
 
 def _is_summarise_command(text: str) -> bool:
     """
@@ -342,7 +342,74 @@ def _is_summarise_command(text: str) -> bool:
     Notes:
         - See _matches_command() for how text is compared.
     """
-    return _matches_command(text, "gather thoughts")
+    return _matches_command(text, settings.COMMAND_SUMMARY)
+
+def _is_help_command(text: str) -> bool:
+    """
+    Checks whether text is the literal help command - "/help".
+
+    Args:
+        text (str)
+
+    Returns:
+        bool:
+            True if text matches the command; otherwise False.
+
+    Notes:
+        - See _matches_command() for how text is compared.
+    """
+    return _matches_command(text, settings.COMMAND_HELP)
+
+def _get_available_commands(chat_id: int, draft_pending: bool) -> list[str]:
+    """
+    Lists the commands a chat can use right now.
+
+    Args:
+        chat_id (int)
+
+        draft_pending (bool):
+            Whether media in this chat is waiting for an instruction.
+
+    Returns:
+        list[str]:
+            The full text of each command, in display order.
+
+    Notes:
+        - The reset command is only listed for a chat in settings.SESSION_RESET_ALLOWED_CHAT_IDS, and not while a draft is pending, when its text would be read as the draft's instruction.
+        - Only decides what is shown. _handle_update() checks the permission again when a command arrives.
+    """
+    commands = [settings.COMMAND_SUMMARY]
+    if chat_id in settings.SESSION_RESET_ALLOWED_CHAT_IDS and not draft_pending:
+        commands.append(settings.COMMAND_RESET)
+
+    return commands
+
+def _handle_help_command(chat_id: int, draft_pending: bool) -> None:
+    """
+    Replies with one button for each command the chat can use.
+
+    Args:
+        chat_id (int)
+
+        draft_pending (bool):
+            Whether media in this chat is waiting for an instruction.
+
+    Returns:
+        None
+
+    Notes:
+        - Pressing a button sends its text as the user's own message, so it is handled as if the command had been typed.
+        - Answered by the gateway itself - no task is created and nothing is sent to the orchestrator.
+    """
+    send_message(
+        chat_id,
+        f"Here's what you can ask {settings.TELEGRAM_BOT_NAME} to do:",
+        reply_markup={
+            "keyboard": [[{"text": command}] for command in _get_available_commands(chat_id, draft_pending)],
+            "resize_keyboard": True,
+            "one_time_keyboard": True
+        }
+    )
 
 def _handle_system_command(chat_id: int, session_id: str, command: SystemCommand) -> None:
     """
@@ -601,7 +668,7 @@ def _handle_update(chat_id: int, user_id: int, update: dict) -> None:
         - callback_query updates are validated via validate_bot_callback() here, rather than falling through to the text branch (which would otherwise read them as empty-text).
         - Any purpose not otherwise handled above is pushed back onto the outbound queue as a button_press, against the same task_id the buttoned message was originally published on - mirrors utils_telegram/utilities/poll_response_handler.py::_push_poll_answer()'s existing task_id-reuse pattern for polls.
         - The global-reset admin command (_is_reset_command()/_handle_system_command(), CODE_TODO.md's Part 1) is only checked on a plain text message with no draft pending - never against a draft-finalising instruction. A draft's media always takes priority; the finalising text is only ever read as an instruction for that media, never as this command, even in the coincidental case where it happens to match the phrase exactly.
-        - The summarise command (_is_summarise_command()) is checked before the draft on a plain text message, for every allowed chat. A pending draft stays pending.
+        - The help and summarise commands (_is_help_command()/_is_summarise_command()) are checked before the draft on a plain text message, for every allowed chat. A pending draft stays pending.
     """
     session_id = _resolve_session_id(chat_id, user_id)
     if session_id is None:
@@ -687,7 +754,9 @@ def _handle_update(chat_id: int, user_id: int, update: dict) -> None:
                         return
             else:
                 text = message.get("text") or ""
-                if _is_summarise_command(text):
+                if _is_help_command(text):
+                    _handle_help_command(chat_id, existing_draft is not None)
+                elif _is_summarise_command(text):
                     _handle_system_command(chat_id, session_id, SystemCommand.SUMMARY)
                 elif existing_draft:
                     try:
