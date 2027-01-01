@@ -9,6 +9,7 @@
 #   - Session registry management, including per-session on-disk directory lifecycle.
 #   - Startup re-run of every task a prior run left unfinished, once per task.
 #   - Admin-triggered and optional scheduled global session resets.
+#   - Optional scheduled daily summary of every active session, queued behind that session's waiting messages.
 #   - Graceful per-session and application-wide shutdown that drains outstanding work before exiting.
 #   - Hands each coalesced batch off to utils_calls/call_dispatch_handler.py for the actual Call pipeline run -
 #     unless it's recognised as a git repository reference, in which case it's handed to
@@ -37,7 +38,7 @@ import logging
 import queue
 import threading
 
-from datetime import timedelta
+from datetime import time, timedelta
 
 from ...config import settings
 from ..utilities import application_time
@@ -68,6 +69,13 @@ _sweep_lock = threading.Lock()
 # Signals the background loop started by start_session_reset_schedule() to stop.
 _session_reset_schedule_stop_event = threading.Event()
 _session_reset_schedule_thread: threading.Thread | None = None
+
+# Signals the background loop started by start_session_summary_schedule() to stop.
+_session_summary_schedule_stop_event = threading.Event()
+_session_summary_schedule_thread: threading.Thread | None = None
+
+# Inbox item type for the timed summary. Only ever queued by this application itself.
+_TIMED_SUMMARY_TYPE = "timed_summary"
 
 # =============================================================================
 
@@ -392,24 +400,24 @@ def trigger_timed_session_reset() -> None:
                 worker.retire()
             logger.info(f"Scheduled session reset (SESSION_RESET_TIME) accepted - signalled {len(snapshot)} active SessionWorker(s) to retire.")
 
-def _seconds_until_next_session_reset_time() -> float:
+def _seconds_until_next(daily_time: time) -> float:
     """
-    Computes the number of seconds from now until the next occurrence of settings.SESSION_RESET_TIME.
+    Computes the number of seconds from now until the next occurrence of a daily wall-clock time.
 
     Args:
-        None
+        daily_time (time):
+            The hour and minute to wait for.
 
     Returns:
         float:
             Seconds until the next occurrence - today's, if it hasn't passed yet; otherwise tomorrow's.
 
     Notes:
-        - Only ever called from within a guard that has already confirmed settings.SESSION_RESET_TIME is set.
-        - "now" comes from application_time(), timezone-aware and anchored to settings.TZ - SESSION_RESET_TIME itself is a plain hour/minute, interpreted as a wall-clock time in that same zone.
-        - A target exactly equal to now (the boundary itself) is treated as already passed, rolling to tomorrow - avoids a zero-second wait firing the reset twice back to back.
+        - "now" comes from application_time(), timezone-aware and anchored to settings.TZ - daily_time itself is a plain hour/minute, interpreted as a wall-clock time in that same zone.
+        - A target exactly equal to now (the boundary itself) is treated as already passed, rolling to tomorrow - avoids a zero-second wait firing twice back to back.
     """
     now = application_time()
-    target = now.replace(hour=settings.SESSION_RESET_TIME.hour, minute=settings.SESSION_RESET_TIME.minute, second=0, microsecond=0)
+    target = now.replace(hour=daily_time.hour, minute=daily_time.minute, second=0, microsecond=0)
     if target <= now:
         target += timedelta(days=1)
 
@@ -428,7 +436,7 @@ def _session_reset_schedule_loop() -> None:
     Notes:
         - Recomputes the wait duration to the next occurrence on every iteration, rather than assuming a fixed 24h period - keeps this correct however far through the day it happened to start.
     """
-    while not _session_reset_schedule_stop_event.wait(_seconds_until_next_session_reset_time()):
+    while not _session_reset_schedule_stop_event.wait(_seconds_until_next(settings.SESSION_RESET_TIME)):
         trigger_timed_session_reset()
 
 def start_session_reset_schedule() -> None:
@@ -472,6 +480,84 @@ def stop_session_reset_schedule() -> None:
         - Does not wait for the loop to actually terminate - it will exit on its next wait() wake-up, which may be up to just under 24h away depending on SESSION_RESET_TIME. Harmless to call unconditionally even if SESSION_RESET_TIME is unset/the loop was never started - setting an Event nothing is waiting on is a no-op.
     """
     _session_reset_schedule_stop_event.set()
+
+def trigger_timed_session_summary() -> None:
+    """
+    Queues the optional daily timed summary on every currently active session.
+
+    Args:
+        None
+
+    Returns:
+        None
+
+    Notes:
+        - telegram_gateway is not told, and no session is cleared.
+        - The summary waits its turn in each session's own inbox, so messages already waiting are answered first and later ones afterwards.
+        - Called only by the background loop started by start_session_summary_schedule().
+    """
+    with _sessions_lock:
+        workers = list(_sessions.values())
+
+    queued = sum(worker.queue_summary() for worker in workers)
+    logger.info(f"Scheduled session summary (SESSION_SUMMARY_TIME) queued for {queued} of {len(workers)} active SessionWorker(s).")
+
+def _session_summary_schedule_loop() -> None:
+    """
+    Background loop calling trigger_timed_session_summary() once every 24h at settings.SESSION_SUMMARY_TIME, until stop_session_summary_schedule() is called.
+
+    Args:
+        None
+
+    Returns:
+        None
+
+    Notes:
+        - Recomputes the wait duration on every iteration, the same as _session_reset_schedule_loop().
+    """
+    while not _session_summary_schedule_stop_event.wait(_seconds_until_next(settings.SESSION_SUMMARY_TIME)):
+        trigger_timed_session_summary()
+
+def start_session_summary_schedule() -> None:
+    """
+    Starts the background daily timed session summary loop, if SESSION_SUMMARY_TIME is configured and one is not already running.
+
+    Args:
+        None
+
+    Returns:
+        None
+
+    Notes:
+        - No-op (logged at info) if SESSION_SUMMARY_TIME is unset - the default, meaning no timed summary at all.
+        - Runs until stop_session_summary_schedule() is called.
+    """
+    global _session_summary_schedule_thread
+
+    if settings.SESSION_SUMMARY_TIME is None:
+        logger.info("SESSION_SUMMARY_TIME is unset - no timed session summary scheduled.")
+    elif _session_summary_schedule_thread is not None and _session_summary_schedule_thread.is_alive():
+        return
+    else:
+        _session_summary_schedule_stop_event.clear()
+        _session_summary_schedule_thread = threading.Thread(target=_session_summary_schedule_loop, daemon=True)
+        _session_summary_schedule_thread.start()
+        logger.info(f"Started timed session summary schedule - next at {settings.SESSION_SUMMARY_TIME.strftime('%H:%M')} {settings.TZ} (daily).")
+
+def stop_session_summary_schedule() -> None:
+    """
+    Stops the background timed session summary loop, if running.
+
+    Args:
+        None
+
+    Returns:
+        None
+
+    Notes:
+        - Does not wait for the loop to terminate, and is harmless if it was never started, the same as stop_session_reset_schedule().
+    """
+    _session_summary_schedule_stop_event.set()
 
 def shutdown_all_session_workers() -> None:
     """
@@ -651,6 +737,8 @@ class SessionWorker:
         self._stop_event = threading.Event()
         self._shutdown_event = threading.Event()
         self._clear_event = threading.Event()
+        # True once a turn has run since the last timed summary. Only used by this worker's own thread.
+        self._used_since_summary = False
         self._thread = threading.Thread(target=self._run, daemon=True, name=f"SessionWorker-{session_id}")
 
     def start(self) -> None:
@@ -724,6 +812,28 @@ class SessionWorker:
             - Takes one place in the inbox, however many messages there are.
         """
         self.inbox.put(messages)
+
+    def queue_summary(self) -> bool:
+        """
+        Queues a timed summary behind whatever is already waiting for this session.
+
+        Args:
+            None
+
+        Returns:
+            bool:
+                True if queued; otherwise False if the inbox is full.
+
+        Notes:
+            - Not recorded as a task, so a summary lost to a crash is not re-run.
+        """
+        try:
+            self.inbox.put_nowait([{"type": _TIMED_SUMMARY_TYPE}])
+        except queue.Full:
+            logger.warning(f"Session inbox full (session_id={self.session_id}) - skipped its timed summary.")
+            return False
+        else:
+            return True
 
     def stop(self) -> None:
         """
@@ -820,7 +930,7 @@ class SessionWorker:
 
     def _process_items(self, items: list[dict]) -> None:
         """
-        Processes queued messages in order, running each session_compact_request on its own between the coalesced batches around it.
+        Processes queued messages in order, running each session_compact_request and timed summary on its own between the coalesced batches around it.
 
         Args:
             items (list[dict]):
@@ -831,16 +941,40 @@ class SessionWorker:
         """
         batch = []
         for item in items:
-            if item.get("type") != "session_compact_request":
+            if item.get("type") not in ("session_compact_request", _TIMED_SUMMARY_TYPE):
                 batch.append(item)
             else:
                 if batch:
                     self._process_batch(batch)
                     batch = []
-                call_dispatch_handler.execute_session_compact(self._publisher, self.session_id, item["task_id"], self.session_dir)
+                if item["type"] == _TIMED_SUMMARY_TYPE:
+                    self._run_timed_summary()
+                else:
+                    call_dispatch_handler.execute_session_compact(self._publisher, self.session_id, item["task_id"], self.session_dir)
 
         if batch:
             self._process_batch(batch)
+
+    def _run_timed_summary(self) -> None:
+        """
+        Runs a queued timed summary, unless it is not worth running.
+
+        Args:
+            None
+
+        Returns:
+            None
+
+        Notes:
+            - Skipped if no turn has run since the last one, or if this worker is shutting down or about to be cleared.
+        """
+        if self._shutdown_event.is_set() or self._clear_event.is_set():
+            logger.info(f"session_id={self.session_id}: skipped its timed summary - this session is stopping.")
+        elif not self._used_since_summary:
+            logger.info(f"session_id={self.session_id}: skipped its timed summary - no new messages since the last one.")
+        else:
+            self._used_since_summary = False
+            call_dispatch_handler.execute_timed_summary(self.session_id, self.session_dir)
 
     def _process_batch(self, batch: list[dict]) -> None:
         """
@@ -870,6 +1004,7 @@ class SessionWorker:
         if not task_ids:
             logger.error(f"session_id={self.session_id}: coalesced batch contained no usable task_id - dropped: {batch}")
         else:
+            self._used_since_summary = True
             final_task_id = task_ids[-1]
             intermediate_task_ids = [task_id for task_id in task_ids if task_id != final_task_id]
             if intermediate_task_ids:

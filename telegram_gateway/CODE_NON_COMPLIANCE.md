@@ -1,8 +1,10 @@
 # Non-Compliance Report — Telegram Gateway Application
 
-**Status legend:** 🟢 Fixed (resolved) · 🟠 Open — Deferred (valid, postponed by decision) · 🔴 Open (needs action) · 🟡 In Progress (partly fixed) · ⚪ Rejected (closed by user decision)
+**Status legend:** 🟢 Fixed (resolved) · 🟠 Open — Deferred (valid, postponed by decision) · 🔴 Open (needs action) · 🟡 In Progress (partly fixed) · ⚪ Rejected (closed by user decision) · 🔵 Under Review (an earlier decision needs confirming)
 
-**At a glance:** 🟢 21 Fixed · 🟡 1 In Progress · 🟠 2 Open — Deferred · ⚪ 1 Rejected · 🔴 0 Open
+**At a glance:** 🟢 22 Fixed · 🟠 2 Open — Deferred · 🔵 1 Under Review · 🔴 6 Open
+
+CCR-032 to CCR-043 belong to `bot_sanctuary/CODE_NON_COMPLIANCE.md`.
 
 ## Review Metadata
 
@@ -13,6 +15,7 @@
 | Reviewer | Claude Code (Code Compliance Reviewer) |
 | Review Date | 2026-09-03 |
 | Follow-up and Validation Dates | 2026-09-03 to 2026-09-12: eight follow-up reviews and five validation-only passes (see Change Log). 2026-10-06: CCR-005, CCR-011 and the CCR-009 clean-up re-checked against source. 2026-10-06: restructured into point form using the `docker_*` reports in `V-Project-Multimedia-Application` as the template |
+| Latest Review | 2027-01-01: commits `5ba0854` to `696ab5f` (Redis replaced by Postgres), plus shared-database and cross-service behaviour. Static only, repeated until a pass found nothing new |
 | Review Depth | Three iterations per review (read, cross-file and concurrency analysis, evidence validation). Each follow-up traced the changed files against `README.md` and `CODE_TODO.md`, and did not rely on "Implemented" markers alone |
 
 ---
@@ -30,6 +33,7 @@
 - Telegram: `utilities/utils_telegram/gateway_inbound.py`, `gateway_outbound.py`
 - Telegram helpers: `typing_indicator.py`, `poll_response_handler.py`, `button_prompt_handler.py`, `image_draft_handler.py`
 - Context: `README.md`, `CODE_TODO.md`, `CODE_SEQUENCE_DIAGRAM.md`, `config_sample.ini`, `compose.dev.yml`
+- Added 2027-01-01: `utilities/utils_postgres/` (all files) and `utils_session/task_reset_handler.py`. `utils_redis/` no longer exists. `gatekeeper.py`, `typing_indicator.py`, `markdown_converter.py`, `logging_setup.py` and `utilities.py` were not re-read
 
 ### Standards Evaluated
 
@@ -46,24 +50,24 @@ PEP 8, PEP 257, OWASP Top 10, CWE mappings, Bandit-style secure coding guidance,
   - Credential exposure through exception logging (CCR-001).
   - Raw user data in logs (CCR-002).
   - Concurrency gaps in session reset and the RabbitMQ publish path (CCR-013, CCR-020, CCR-021).
-- **Open items** are two Low-severity network and memory hardening points (CCR-005, CCR-011) and the TLS half of CCR-004.
+- **Open items (2027-01-01):** the bot token can still leave the gateway in a failure reason (CCR-026), concurrent resets can delete a new session (CCR-027), both services use a database superuser (CCR-031), and three Low reliability points (CCR-028 to CCR-030). CCR-005 and CCR-011 remain deferred.
 
 ### Total Findings
 
-- **25 numbered findings:** 2 High (CCR-001, CCR-021), 11 Medium (CCR-002, CCR-003, CCR-004, CCR-006, CCR-012, CCR-013, CCR-019, CCR-020, CCR-022, CCR-023, CCR-025), 9 Low (CCR-005, CCR-007, CCR-008, CCR-009, CCR-011, CCR-014, CCR-015, CCR-016, CCR-024), 3 Informational (CCR-010, CCR-017, CCR-018).
+- **31 numbered findings:** 3 High (CCR-001, CCR-021, CCR-026), 13 Medium (CCR-002, CCR-003, CCR-004, CCR-006, CCR-012, CCR-013, CCR-019, CCR-020, CCR-022, CCR-023, CCR-025, CCR-027, CCR-031), 12 Low (CCR-005, CCR-007, CCR-008, CCR-009, CCR-011, CCR-014, CCR-015, CCR-016, CCR-024, CCR-028, CCR-029, CCR-030), 3 Informational (CCR-010, CCR-017, CCR-018).
 - **2 unnumbered Informational notes:** blank `RESET_NOTICE_MESSAGE`, and permanent `session:<chat_id>` retention. Both are disclosed design choices.
 - Severities are as first raised. CCR-003 and CCR-004 were later reassessed, see their entries.
-- **21 Fixed:** CCR-001, 002, 003, 007, 008, 009, 010, and CCR-012 to CCR-025.
-- **1 In Progress:** CCR-004 (authentication fixed, TLS open).
+- **22 Fixed:** CCR-001 to CCR-004, CCR-007 to CCR-010, and CCR-012 to CCR-025.
 - **2 Open — Deferred:** CCR-005, CCR-011.
-- **1 Rejected:** CCR-006 (residual risk accepted).
+- **1 Under Review:** CCR-006 (previously Rejected with the risk accepted).
+- **6 Open:** CCR-026 to CCR-031.
 
 ### Remediation Summary
 
 - **Applied by the reviewer (2026-09-03, at the user's instruction):** CCR-001, CCR-002, CCR-007, CCR-009, CCR-010, plus the CCR-006 log-leakage check.
 - **Already in the repository when validated:** CCR-003, CCR-004 (partly), CCR-008, CCR-012 to CCR-025.
 - **Documentation-only change by the reviewer (2026-09-12):** corrected the stale `get_all_pending_resets()` docstring that followed CCR-023.
-- **No High or Medium finding is open.**
+- **2027-01-01:** CCR-026 (High), CCR-027 and CCR-031 (Medium) are open. Nothing was remediated in this review.
 
 ### Re-validation Note
 
@@ -72,10 +76,16 @@ PEP 8, PEP 257, OWASP Top 10, CWE mappings, Bandit-style secure coding guidance,
   - CCR-011: `_registered_callbacks` is still pruned by age only. Unchanged.
   - CCR-009: the `utilities/logging.py` stub is gone, so the manual clean-up it needed is done.
 - **Every other finding** was last validated on the date shown in its entry and has not been re-read since.
+- **2027-01-01:** findings were re-checked against the Postgres code.
+  - CCR-004: Redis has been removed, so it is closed. CCR-008 and CCR-022 stay Fixed for the same reason.
+  - CCR-005: now covers RabbitMQ and Postgres. CCR-006: moved to Under Review. CCR-011: unchanged.
+  - CCR-013: the per-chat lock went with Redis. The original race is now covered by `SELECT ... FOR SHARE` in `insert_task()`. A related reset race is CCR-027.
+  - CCR-012, 015, 019 and 023: new Postgres mechanisms, still Fixed.
+  - All other Fixed findings still hold.
 
 ### Compliance Verdict
 
-**Mostly Compliant**: no Critical, High or Medium finding is open. Two Low items are deferred and one Medium item is partly fixed.
+**Partially Compliant** (2027-01-01): CCR-026 (High), CCR-027 and CCR-031 (Medium) are open.
 
 ---
 
@@ -85,8 +95,14 @@ PEP 8, PEP 257, OWASP Top 10, CWE mappings, Bandit-style secure coding guidance,
 
 | ID | Severity | Title | Status |
 |----|----------|-------|--------|
-| CCR-004 | Medium → Low | Redis connection has no TLS (authentication added) | 🟡 In Progress |
-| CCR-005 | Low | No TLS on RabbitMQ or Redis connections | 🟠 Open — Deferred |
+| CCR-026 | High | Bot token can leave the gateway in a delivery failure reason | 🔴 Open |
+| CCR-027 | Medium | Concurrent resets can delete a newly created session | 🔴 Open |
+| CCR-031 | Medium | Both services connect to Postgres as a shared superuser | 🔴 Open |
+| CCR-028 | Low | A poll answer can be lost while the poll is closing | 🔴 Open |
+| CCR-029 | Low | Input can be lost or repeated when a database call fails mid-update | 🔴 Open |
+| CCR-030 | Low | Database queries have no time limit | 🔴 Open |
+| CCR-006 | Medium | Token-bearing file URL stored in Postgres and sent to RabbitMQ | 🔵 Under Review |
+| CCR-005 | Low | No TLS on RabbitMQ or Postgres connections | 🟠 Open — Deferred |
 | CCR-011 | Low | `_registered_callbacks` has no size cap | 🟠 Open — Deferred |
 
 ### Resolved Findings
@@ -96,7 +112,7 @@ PEP 8, PEP 257, OWASP Top 10, CWE mappings, Bandit-style secure coding guidance,
 | CCR-001 | High | Bot token written to logs through exception tracebacks | 🟢 Fixed |
 | CCR-002 | Medium | Raw Telegram updates logged in full | 🟢 Fixed |
 | CCR-003 | Medium → Low | Hard-coded default RabbitMQ credentials | 🟢 Fixed |
-| CCR-006 | Medium | Token-bearing file URL forwarded to Redis and RabbitMQ | ⚪ Rejected |
+| CCR-004 | Medium → Low | Redis connection has no TLS (Redis since removed) | 🟢 Fixed |
 | CCR-007 | Low | Import-time side effects in `main.py` | 🟢 Fixed |
 | CCR-008 | Low | Redis client had no socket timeouts | 🟢 Fixed |
 | CCR-009 | Low | `utilities/logging.py` shadowed the standard library | 🟢 Fixed |
@@ -119,6 +135,179 @@ PEP 8, PEP 257, OWASP Top 10, CWE mappings, Bandit-style secure coding guidance,
 ---
 
 ## Open Findings (Detail)
+
+### CCR-026 — Bot Token Can Leave the Gateway in a Delivery Failure Reason
+
+**Severity:** High
+
+**Location:** `utils_telegram/gateway_outbound.py::_classify_rejection` (lines 63–72); `utils_queue/error_handling.py::push_tier1_delivery_failed`; `bot_sanctuary` `session_worker.py::_extract_item_text` (lines 561–568) and `submit`
+
+**Violated Standard:**
+- CWE-209: Generation of Error Message Containing Sensitive Information
+- CWE-522: Insufficiently Protected Credentials
+
+**Description:**
+- When a rejection has no usable JSON `description`, `reason` falls back to `str(exc)`. A `requests` error message includes the request URL, which contains the bot token.
+- `reason` is sent in `delivery_failed` without redaction. CCR-001 redacts log output only.
+
+**Evidence:**
+- `reason = response.json().get("description") or str(exc)`, with `str(exc)` also used on `ValueError` and when there is no response.
+- `bot_sanctuary` puts `reason` into the model prompt. Since `696ab5f` it also saves the message in `sanctuary_active_tasks.payload`, and `redact_media_urls()` does not cover `reason`.
+
+**Impact:**
+- The token can reach RabbitMQ, Postgres, the LLM provider and its saved transcripts, and could be quoted back to a user. It gives full control of the bot.
+
+**Recommended Remediation:**
+- Redact the token in `_classify_rejection()` before returning, and never fall back to raw exception text.
+
+**Confidence:** High for the code path. It needs a non-JSON error, such as an HTML 502 from Telegram or a proxy.
+
+**Status / Decision:** 🔴 Open
+
+---
+
+### CCR-027 — Concurrent Resets Can Delete a Newly Created Session
+
+**Severity:** Medium
+
+**Location:** `utils_session/session_reset_handler.py`: `_apply_session_reset` (lines 166–178) and its looping callers (lines 260, 328, 352, 373); `utils_postgres/user_session.py::delete_session`
+
+**Violated Standard:**
+- CWE-362: Race Condition
+- CWE-367: Time-of-check Time-of-use
+
+**Description:**
+- The consumer thread and the ceiling sweep thread can both apply resets, and no lock serialises them.
+- Callers loop over a list read earlier. `_apply_session_reset()` does not check that the session is still marked, and `delete_session()` deletes by chat and user, not by `session_id`.
+
+**Evidence:**
+- One thread resets a chat, the user sends a message and gets a new session, then the other thread reaches that chat in its stale list and deletes the new session. Each application makes Telegram and RabbitMQ calls, so the list can be many seconds old.
+- `start_queue_consumer` runs before `resync_pending_resets`, so the same overlap exists at startup.
+
+**Impact:**
+- The new conversation and its open task are deleted, its reply is dropped, and the reset notice can be sent twice.
+
+**Recommended Remediation:**
+- Delete only the session that is still marked, by `session_id`, and send the notices only if a row was deleted.
+
+**Confidence:** High for the code; the timing window is narrow.
+
+**Status / Decision:** 🔴 Open
+
+---
+
+### CCR-031 — Both Services Connect to Postgres as a Shared Superuser
+
+**Severity:** Medium
+
+**Location:** `compose.dev.yml` lines 64–66 and 107–111; `setup.sh`; both `utils_postgres/database.py`
+
+**Violated Standard:**
+- CWE-250: Execution with Unnecessary Privileges
+- OWASP A05:2021: Security Misconfiguration
+
+**Description:**
+- Both services use `POSTGRES_USER`, which the official image creates as a superuser.
+
+**Evidence:**
+- `DB_USER` for each service and `POSTGRES_USER` come from the same variable.
+
+**Impact:**
+- A compromise of either service gives full control of the database server, including running programs in its container through `COPY ... PROGRAM`.
+- `bot_sanctuary` can read chat IDs, user IDs and token-bearing draft URLs, which the design says it must never see.
+
+**Recommended Remediation:**
+- Give the services an ordinary, non-superuser role. Separate roles per service would also restore the identity boundary.
+
+**Confidence:** High
+
+**Status / Decision:** 🔴 Open. `bot_sanctuary/CODE_TODO.md` records a deliberate choice to share one login. It does not mention superuser rights, so that part is not treated as accepted.
+
+---
+
+### CCR-028 — A Poll Answer Can Be Lost While the Poll Is Closing
+
+**Severity:** Low
+
+**Location:** `utils_telegram/utilities/poll_response_handler.py`: `_push_poll_answer` (lines 65–72), `_finalise_poll` (lines 142–146), `close_orphaned_polls` (line 339)
+
+**Violated Standard:**
+- CWE-703: Improper Check or Handling of Exceptional Conditions
+
+**Description:**
+- The poll row is deleted first. If the session lookup then fails, the answer is dropped and cannot be retried.
+- At startup the consumer is already running, so a poll just saved but not yet given a timer can be closed as orphaned.
+
+**Evidence:**
+- `except OperationalError: chat = None` follows `delete_poll()`. The docstring says nothing has been pushed and it is safe to repeat. `message_handler.py` calls `insert_poll()` before `start_poll_timer()`.
+
+**Impact:**
+- The user's answer is lost, or a new poll closes at once.
+
+**Recommended Remediation:**
+- Delete the row after the answer is sent, and only close polls created before startup.
+
+**Confidence:** High
+
+**Status / Decision:** 🔴 Open
+
+---
+
+### CCR-029 — Input Can Be Lost or Repeated When a Database Call Fails Mid-Update
+
+**Severity:** Low
+
+**Location:** `utils_telegram/gateway_inbound.py`: draft finalisation (lines 692–702), `_handle_system_command` (line 382), `_push_button_press` (line 517)
+
+**Violated Standard:**
+- CWE-755: Improper Handling of Exceptional Conditions
+
+**Description:**
+- The draft is deleted before the task is created and pushed, so a later failure loses the media.
+- `delete_task()` is unguarded in `_handle_system_command()`, unlike in `_push_task()`.
+- A button token is consumed before the session lookup that can fail.
+
+**Evidence:**
+- A retried update creates a second task after the unguarded delete raises, and finds the button "not registered".
+
+**Impact:**
+- The user must resend media, a button press is silently lost, or a command leaves an extra open task.
+
+**Recommended Remediation:**
+- Delete the draft after the push succeeds, guard the delete, and consume the button only once the press is sent.
+
+**Confidence:** High
+
+**Status / Decision:** 🔴 Open
+
+---
+
+### CCR-030 — Database Queries Have No Time Limit
+
+**Severity:** Low
+
+**Location:** `initialise_postgres_connection()` in both `utils_postgres/database.py`
+
+**Violated Standard:**
+- CWE-400: Uncontrolled Resource Consumption (closest)
+
+**Description:**
+- Only `connect_timeout` is set. There is no `statement_timeout` and no TCP keepalive tuning.
+
+**Evidence:**
+- `ThreadedConnectionPool(...)` passes neither. `CODE_TODO.md` records two disconnections of the SSD that holds the database.
+
+**Impact:**
+- A hung query blocks its thread without limit. The poll and alert locks are held during queries, so polls or all sends can stall.
+
+**Recommended Remediation:**
+- Set a statement timeout and keepalive options on the pool.
+
+**Confidence:** Medium
+
+**Status / Decision:** 🔴 Open
+
+---
 
 ### CCR-004 — Redis Connection Has No TLS (Authentication Added)
 
@@ -144,7 +333,7 @@ PEP 8, PEP 257, OWASP Top 10, CWE mappings, Bandit-style secure coding guidance,
 
 **Confidence:** High for the code gap. Exploitability depends on network topology, which is outside the repository.
 
-**Status / Decision:** 🟡 In Progress (validated 2026-09-03). Authentication added outside the reviewer's edits. TLS merged into CCR-005.
+**Status / Decision:** 🟢 Fixed (2027-01-01). Redis has been removed from both services and Compose. Previously 🟡 In Progress (validated 2026-09-03): authentication added outside the reviewer's edits, TLS merged into CCR-005.
 
 ---
 
@@ -174,6 +363,10 @@ PEP 8, PEP 257, OWASP Top 10, CWE mappings, Bandit-style secure coding guidance,
 
 **Status / Decision:** 🟠 Open — Deferred. Accepted risk for a closed-network deployment. Re-checked 2026-10-06, unchanged.
 
+**Update 2027-01-01:**
+- Redis is gone. Neither service sets `sslmode` for Postgres, and the server has no TLS configured, so chat IDs, media URLs and saved message text cross the Docker network in cleartext.
+- The earlier acceptance named RabbitMQ and Redis. Please confirm that it also covers Postgres.
+
 ---
 
 ### CCR-011 — `_registered_callbacks` Has No Size Cap
@@ -199,6 +392,34 @@ PEP 8, PEP 257, OWASP Top 10, CWE mappings, Bandit-style secure coding guidance,
 **Confidence:** Medium
 
 **Status / Decision:** 🟠 Open — Deferred. Skipped at the user's request on 2026-09-03. Re-checked 2026-10-06, unchanged.
+
+---
+
+### CCR-006 — Token-Bearing File URL Stored in Postgres and Sent to RabbitMQ
+
+**Severity:** Medium
+
+**Location:** `utils_telegram/gateway_inbound.py::_resolve_file_url`; `utils_postgres/user_draft.py::insert_draft`
+
+**Violated Standard:**
+- CWE-522: Insufficiently Protected Credentials (closest)
+
+**Description:**
+- The original entry is kept under Resolved Findings. Its acceptance says to re-open if the trust boundary changes, and it has.
+
+**Evidence:**
+- `gateway_drafts.media_url` is now written to disk on the SSD. Expired rows are removed only hourly.
+- `bot_sanctuary` can read it through the shared superuser login (CCR-031).
+
+**Impact:**
+- The token can persist in database files and any backup of them, beyond the URL's one-hour life.
+
+**Recommended Remediation:**
+- Store the Telegram `file_id` and resolve the URL when the draft is used, or confirm that the accepted risk still applies.
+
+**Confidence:** High
+
+**Status / Decision:** 🔵 Under Review (2027-01-01). Previously ⚪ Rejected with residual risk accepted (2026-09-03).
 
 ---
 
@@ -393,9 +614,9 @@ Each entry below is condensed. Evidence, line numbers and full validation notes 
 | CCR-001 | High | Security / Logging | `gateway_outbound.py`, `gateway_inbound.py` | CWE-532, CWE-522 | 🟢 Fixed |
 | CCR-002 | Medium | Security / Governance | `gateway_inbound.py::poll_updates` | CWE-532 | 🟢 Fixed |
 | CCR-003 | Medium → Low | Security / Credentials | `config.py` | CWE-798 | 🟢 Fixed |
-| CCR-004 | Medium → Low | Security / Transport | `database.py`, `config.py` | CWE-306 (closed), CWE-319 | 🟡 In Progress |
+| CCR-004 | Medium → Low | Security / Transport | `database.py`, `config.py` | CWE-306 (closed), CWE-319 | 🟢 Fixed |
 | CCR-005 | Low | Security / Transport | `queue.py`, `database.py` | CWE-319 | 🟠 Open — Deferred |
-| CCR-006 | Medium | Security / Governance | `gateway_inbound.py` | CWE-522 (closest) | ⚪ Rejected |
+| CCR-006 | Medium | Security / Governance | `gateway_inbound.py`, `user_draft.py` | CWE-522 (closest) | 🔵 Under Review |
 | CCR-007 | Low | Maintainability | `main.py` | Best practice | 🟢 Fixed |
 | CCR-008 | Low | Reliability | `database.py` | CWE-400 (closest) | 🟢 Fixed |
 | CCR-009 | Low | Maintainability | `utilities/logging.py` | PEP 8 | 🟢 Fixed |
@@ -415,6 +636,12 @@ Each entry below is condensed. Evidence, line numbers and full validation notes 
 | CCR-023 | Medium | Reliability | `session_reset_handler.py`, `database.py::get_pending_reset` | CWE-697, CWE-393 (closest) | 🟢 Fixed |
 | CCR-024 | Low | Maintainability | `gateway_inbound.py::_is_reset_command` | Consistency | 🟢 Fixed |
 | CCR-025 | Medium | Reliability | `config.py::get_env_timezone` | CWE-248, CWE-755 (closest) | 🟢 Fixed |
+| CCR-026 | High | Security / Credentials | `gateway_outbound.py` | CWE-209, CWE-522 | 🔴 Open |
+| CCR-027 | Medium | Concurrency | `session_reset_handler.py` | CWE-362, CWE-367 | 🔴 Open |
+| CCR-028 | Low | Reliability | `poll_response_handler.py` | CWE-703 | 🔴 Open |
+| CCR-029 | Low | Reliability | `gateway_inbound.py` | CWE-755 | 🔴 Open |
+| CCR-030 | Low | Reliability | `database.py` (both services) | CWE-400 (closest) | 🔴 Open |
+| CCR-031 | Medium | Security / Privilege | `compose.dev.yml` | CWE-250 | 🔴 Open |
 
 ---
 
@@ -422,19 +649,20 @@ Each entry below is condensed. Evidence, line numbers and full validation notes 
 
 ### Verdict
 
-**Mostly Compliant**
+**Partially Compliant** (2027-01-01, previously Mostly Compliant)
 
 ### Rationale
 
-- No injection, access-control or memory-safety defect is known.
-- Both High findings (CCR-001, CCR-021) and every Medium finding except CCR-004 are Fixed.
-- CCR-004 is partly fixed. Its TLS half is the same gap as CCR-005.
-- Two Low items (CCR-005, CCR-011) are deferred by decision.
+- No injection or memory-safety defect is known. SQL is fully parameterised.
+- One High (CCR-026) and two Medium findings (CCR-027, CCR-031) are open.
+- CCR-001 to CCR-004 and CCR-007 onwards, up to CCR-025, are Fixed, except the deferred CCR-005 and CCR-011.
 - Most fixes were validated against disk and were not authored by the reviewer.
 
 ### Remaining Blockers to Compliance
 
-- **CCR-005 and CCR-004 (TLS):** low risk under the closed-network deployment. Revisit if RabbitMQ or Redis is exposed beyond the host.
+- **CCR-026, CCR-027 and CCR-031.**
+- **CCR-006:** needs your decision on whether the accepted risk still applies.
+- **CCR-005:** low risk under the closed-network deployment. Revisit if RabbitMQ or Postgres is exposed beyond the host.
 - **CCR-011:** optional hardening, not a blocker.
 
 ### Accepted Risks
@@ -449,8 +677,12 @@ Each entry below is condensed. Evidence, line numbers and full validation notes 
 - **CCR-022:** Redis gives up after one startup attempt by default. Revisit if startup-window degradation is observed.
 - **CCR-019:** an outstanding alert is missed if Redis is unreachable during startup.
 - **CCR-013:** the per-chat lock covers a single process only.
+- **2027-01-01:** the Redis items above (CCR-019, CCR-022 and the lock in CCR-013) no longer apply. CCR-006 is Under Review.
 
 **Classification**
+- **Mandatory compliance issue:** none, as no mandatory standard applies to this Python code.
+- **Security concern (2027-01-01):** CCR-026, CCR-031 (open), CCR-005 (deferred), CCR-006 (under review).
+- **Safety / reliability concern (2027-01-01):** CCR-027 to CCR-030 (open). No physical safety concern.
 - **Security concern:** CCR-004, CCR-005, CCR-006 (open or accepted). CCR-001, CCR-002, CCR-003 (Fixed).
 - **Safety / reliability concern:** CCR-011 (open). CCR-008, CCR-012, CCR-013, CCR-015, CCR-019 to CCR-023, CCR-025 (Fixed).
 - **Best-practice recommendation:** CCR-007, CCR-009, CCR-010, CCR-014, CCR-016 to CCR-018, CCR-024 (Fixed).
@@ -473,3 +705,4 @@ Each entry below is condensed. Evidence, line numbers and full validation notes 
 | 2026-09-12 | Review of the `session_reset` broad-sweep redesign. Added CCR-023 and CCR-024, then confirmed both Fixed the same day. The reviewer corrected the stale `get_all_pending_resets()` docstring at the user's instruction. |
 | 2026-09-12 | Review of the timezone and centralised-time change. Added CCR-025, then confirmed it Fixed the same day. The migration itself was complete with no TZ-dependent scheduling regression. |
 | 2026-10-06 | Restructured into point form using the `V-Project-Multimedia-Application` `docker_*` reports as the template. CCR-005, CCR-011 and the CCR-009 clean-up re-checked against source. All 25 findings, severities, standards and statuses kept. Per-pass narrative, evidence listings and the Fix Mode Traceability tables were condensed into the entries above. No code changed. |
+| 2027-01-01 | Review of commits `5ba0854` to `696ab5f`. Added CCR-026 to CCR-031. CCR-004 closed as Redis was removed. CCR-005 widened to Postgres. CCR-006 moved from Rejected to Under Review. Verdict lowered to Partially Compliant. Created `bot_sanctuary/CODE_NON_COMPLIANCE.md` (CCR-032 to CCR-043). No source code changed. |

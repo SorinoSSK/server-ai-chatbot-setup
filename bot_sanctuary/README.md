@@ -36,7 +36,7 @@ Python application root is located at `bot_sanctuary/bot_sanctuary_application`.
 
 1. Ensure `DATA_DIR`/`SESSION_DIR` exist and configure logging.
 2. Register `SIGINT`/`SIGTERM` handlers.
-3. `initialise_application()` starts every LLM provider's own always-on service, if it has one (today, only Claude's `claude_session_service.py`, and only if Claude is configured for OAuth access - see `utils_agents/agent_interface.py::initialise_llm_services()`), runs a startup LLM credential smoke test, opens the PostgreSQL connection pool and then the RabbitMQ consume connection (each retrying indefinitely until reachable), creates any missing PostgreSQL table, publishes an unconditional `bot_started` event (`{"type": "bot_started"}`, no other fields - fired on every startup regardless of cause, crash or routine redeploy alike, so `telegram_gateway` can resolve any session_reset it's still holding for this application), re-runs the tasks a prior run left unfinished (see "Task tracking" below), starts the optional daily timed session reset schedule (`SESSION_RESET_TIME`, if configured - see "Session Reset" under Environment Variables below), then starts the background consumer thread.
+3. `initialise_application()` starts every LLM provider's own always-on service, if it has one (today, only Claude's `claude_session_service.py`, and only if Claude is configured for OAuth access - see `utils_agents/agent_interface.py::initialise_llm_services()`), runs a startup LLM credential smoke test, opens the PostgreSQL connection pool and then the RabbitMQ consume connection (each retrying indefinitely until reachable), creates any missing PostgreSQL table, publishes an unconditional `bot_started` event (`{"type": "bot_started"}`, no other fields - fired on every startup regardless of cause, crash or routine redeploy alike, so `telegram_gateway` can resolve any session_reset it's still holding for this application), re-runs the tasks a prior run left unfinished (see "Task tracking" below), starts the optional daily timed session reset schedule (`SESSION_RESET_TIME`, if configured - see "Session Reset" under Environment Variables below) and the optional daily session summary schedule (`SESSION_SUMMARY_TIME`), then starts the background consumer thread.
 4. The main thread blocks until a shutdown signal is received.
 
 If PostgreSQL or RabbitMQ is lost after the first connection but before startup finishes, the step that failed is retried without a limit, and completed steps are not repeated.
@@ -67,11 +67,17 @@ On acceptance, `session_reset` is published to `telegram_gateway` immediately - 
 
 Crash recovery for this feature relies on the unconditional `bot_started` broadcast rather than resuming an interrupted sweep - an in-progress sweep is purely in-memory state and is simply lost if the process restarts mid-sweep, with `telegram_gateway`'s own pending-reset ceiling acting as the eventual fallback.
 
+#### Daily Session Summary
+
+At `SESSION_SUMMARY_TIME` each day, a summary is queued in every active `SessionWorker`'s own inbox. It runs in order: messages already waiting are answered first, and messages that arrive while it runs are answered afterwards, from the summarised chat. `telegram_gateway` and the user are not told, and no session is cleared.
+
+A session is skipped if no turn has run since its last summary, if its size is below `SESSION_SUMMARY_MIN_TOKENS` or unavailable, or if it is shutting down or being reset. Only Claude is supported - any other provider is skipped without being called. A summary interrupted by a crash or missed while the application was down is not run again until the next day.
+
 #### Shutdown
 
 On the first `SIGINT`/`SIGTERM`, the signal handler raises `ShutdownRequested` on the main thread, during startup or while it is blocked. The handler takes no lock and logs nothing, so it cannot deadlock. `main()` catches the exception, ignores later signals, logs the one received, then calls `terminate_application()`:
 
-1. Stop the timed session reset schedule, if it was ever started (harmless no-op otherwise).
+1. Stop the timed session reset and summary schedules, if they were ever started (harmless no-op otherwise).
 2. Stop the RabbitMQ consumer, and wait up to `Q_CONSUMER_STOP_TIMEOUT` for it to finish its current message.
 3. Signal every active `SessionWorker` to finish its queued work, and wait for each (bounded by `SESSION_SHUTDOWN_TIMEOUT_SECONDS`).
 4. Stop every LLM provider's own always-on service, if it was started - deliberately after every `SessionWorker` has finished, since a worker's last turn may still be mid-call against it.
@@ -268,6 +274,13 @@ Exits `0` on success, `1` on failure - check the container logs either way for d
 |---------|---------|
 | SESSION_RESET_TIME | Optional daily wall-clock time (e.g. `13:00` or `1:00pm`) at which this application fires a global session reset itself, on its own schedule - publishing `session_reset` (`task_id: null`) directly, the same as an accepted `session_clear_request` but with no requesting task to echo back. Empty (default) means no timed reset - `telegram_gateway` has no authority to trigger one on a schedule; only this timer or an admin command (via `session_clear_request`) ever starts one. Accepts a 24-hour value with no am/pm suffix, or a 12-hour value with one; `12:00am` and `12:00pm` are both read as noon - see `config.py::get_env_time()`. Interpreted as a wall-clock time in `TZ` (above), not the container's raw local time. |
 
+#### Session Summary
+
+| Variable | Purpose |
+|---------|---------|
+| SESSION_SUMMARY_TIME | Optional daily wall-clock time at which every active session is summarised. Sourced from `config.ini`'s `CHATBOT_SESSION_SUMMARY_TIME`. Empty (default) means no timed summary. Accepts the same values as `SESSION_RESET_TIME`, in `TZ`. |
+| SESSION_SUMMARY_MIN_TOKENS | Smallest session the timed summary will compact, in tokens (default 15000). |
+
 #### Postgres Connection
 
 | Variable | Purpose |
@@ -300,7 +313,8 @@ flowchart TD
         Tables --> BotStarted["_push_bot_started() - publish {type: bot_started}, best-effort"]
         BotStarted --> Rerun["rerun_unfinished_tasks() - re-run each unfinished task once, or ask the user to resend it"]
         Rerun --> Schedule["start_session_reset_schedule() - no-op unless SESSION_RESET_TIME is set"]
-        Schedule --> Consumer["start_queue_consumer()"]
+        Schedule --> Summary["start_session_summary_schedule() - no-op unless SESSION_SUMMARY_TIME is set"]
+        Summary --> Consumer["start_queue_consumer()"]
     end
 
     Consumer --> Block(["Main thread blocks on shutdown_event.wait()"])
@@ -360,7 +374,7 @@ flowchart TD
     Schedule -.->|daily at SESSION_RESET_TIME| RS1
 
     Block -- "SIGINT/SIGTERM -> ShutdownRequested" --> Term["terminate_application()"]
-    Term --> S0["stop_session_reset_schedule() - harmless no-op if never started"]
+    Term --> S0["stop_session_reset_schedule() / stop_session_summary_schedule() - harmless no-op if never started"]
     S0 --> S1["stop_queue_consumer()"]
     S1 --> S1b["shutdown_all_session_workers()"]
     S1b --> S1c["terminate_llm_services() - stops each provider's own always-on service, if started"]

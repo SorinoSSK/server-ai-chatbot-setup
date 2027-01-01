@@ -105,7 +105,7 @@ class Settings:
         # Returned in place of a reply once Claude has compacted a session, since it sends no text of its own.
         self.CLAUDE_COMPACTED                                   = "[session compacted]"
 
-        # A session may only be compacted once its context window usage reaches this many tokens.
+        # A user may only have a session compacted once its context window usage reaches this many tokens.
         DEFAULT_COMPACT_MIN_TOKENS                              = 100000
         self.COMPACT_MIN_TOKENS                                 = get_env_int("COMPACT_MIN_TOKENS", DEFAULT_COMPACT_MIN_TOKENS)
 
@@ -367,6 +367,15 @@ class Settings:
         # No LLM provider's own session-expiry logic aligns to this any more - qwen_interface.py's and deepseek_interface.py's local TTL cutoffs are plain day counts (alignment removed 2026-09-20), since this reset already clears their marker/transcript along with the whole session directory.
         DEFAULT_SESSION_RESET_TIME                              = ""
         self.SESSION_RESET_TIME                                 = get_env_time("SESSION_RESET_TIME", DEFAULT_SESSION_RESET_TIME)
+
+        # Session Summary (see utils_session/session_worker.py::trigger_timed_session_summary())
+        # Optional daily summary of every active session. Empty (the default) means no timed summary at all.
+        # Read the same way as SESSION_RESET_TIME, as a wall-clock time in settings.TZ.
+        DEFAULT_SESSION_SUMMARY_TIME                            = ""
+        self.SESSION_SUMMARY_TIME                               = get_env_time("SESSION_SUMMARY_TIME", DEFAULT_SESSION_SUMMARY_TIME)
+        # The timed summary skips a session whose context window usage is below this many tokens.
+        DEFAULT_SESSION_SUMMARY_MIN_TOKENS                      = 15000
+        self.SESSION_SUMMARY_MIN_TOKENS                         = get_env_int("SESSION_SUMMARY_MIN_TOKENS", DEFAULT_SESSION_SUMMARY_MIN_TOKENS)
 
         # Postgres Connection
         DEFAULT_DB_HOST                                         = "chatbot-postgres"

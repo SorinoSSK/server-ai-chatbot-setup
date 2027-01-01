@@ -9,6 +9,7 @@
 #   - message_dissect() - the single place deciding whether a Call's result is a call pass (handoff), a valid tool call, or needs a corrective retry - and queues whichever applies.
 #   - execute_dispatch_call() - seeds dispatch_queue with the turn's entry hop, runs dispatch_call(), and publishes its outcome via utils_agents/agent_tools.py, on the caller's own thread/publisher.
 #   - execute_session_compact() - summarises a session outside the Call pipeline, and tells the user whether it worked.
+#   - execute_timed_summary() - summarises a session for the daily timed summary, silently.
 #
 # Notes       :
 #   - Entry point is always "chat" - every hop is expressed as one {"target_call", "prompt", "coding_allowed"} item on dispatch_queue.
@@ -276,6 +277,33 @@ def execute_session_compact(publisher: "RabbitMQPublisher", session_id: str, tas
     else:
         mark_task_complete(task_id)
         logger.info(f"session_id={session_id}: closed task_id={task_id} after its compaction request (succeeded={succeeded}).")
+
+def execute_timed_summary(session_id: str, session_dir: Path) -> None:
+    """
+    Summarises a session's own chat for the daily timed summary, without telling telegram_gateway or the user.
+
+    Args:
+        session_id (str)
+
+        session_dir (Path):
+            The calling SessionWorker's own on-disk session root directory.
+
+    Returns:
+        None
+
+    Notes:
+        - A session below SESSION_SUMMARY_MIN_TOKENS, or whose usage is unavailable, is left as it is.
+        - Never raises - a failure is logged, and the next daily summary is the retry.
+    """
+    call_session_dir = session_dir / settings.CALL_NAME_CHAT / settings.LLM_CHAT_TYPE
+    try:
+        if not check_compact_allowable(settings.LLM_CHAT_TYPE, call_session_dir, settings.SESSION_SUMMARY_MIN_TOKENS):
+            logger.info(f"session_id={session_id}: skipped its timed summary - below SESSION_SUMMARY_MIN_TOKENS={settings.SESSION_SUMMARY_MIN_TOKENS}, or its usage is unavailable.")
+        else:
+            succeeded = asyncio.run(compact_session(settings.LLM_CHAT_TYPE, call_session_dir))
+            logger.info(f"session_id={session_id}: finished its timed summary (succeeded={succeeded}).")
+    except Exception:
+        logger.exception(f"session_id={session_id}: timed summary raised unexpectedly.")
 
 def message_dissect(dispatch_queue: "queue.Queue", target_call: str, result: dict | str, coding_allowed: bool) -> dict | None:
     """

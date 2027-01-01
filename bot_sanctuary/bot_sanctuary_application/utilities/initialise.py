@@ -12,7 +12,7 @@
 #   - RabbitMQ consume connection and background consumer lifecycle management.
 #   - Unconditional bot_started broadcast on every startup.
 #   - Re-run of every task a prior run left unfinished.
-#   - Starts the optional daily timed global session reset, if configured.
+#   - Starts the optional daily timed global session reset and session summary, if configured.
 #   - Graceful shutdown of active session workers ahead of connection teardown, then the LLM services above.
 #
 # Notes       :
@@ -49,7 +49,9 @@ from .utils_session.session_worker import (
     rerun_unfinished_tasks,
     shutdown_all_session_workers,
     start_session_reset_schedule,
-    stop_session_reset_schedule
+    stop_session_reset_schedule,
+    start_session_summary_schedule,
+    stop_session_summary_schedule
 )
 
 # =============================================================================
@@ -123,7 +125,7 @@ def initialise_application(shutdown_event: ShutdownSignal) -> bool:
     """
     Runs application startup steps.
 
-    Starts every LLM provider's own always-on service, performs the LLM credential smoke test, syncs then resolves settings.GIT_HOSTS against GIT_SSH_DIR's own ssh_config, opens the PostgreSQL connection pool, establishes the RabbitMQ consume connection, creates the PostgreSQL tables, broadcasts bot_started, re-runs the tasks a prior run left unfinished, starts the optional timed session reset schedule, and starts the background message consumer.
+    Starts every LLM provider's own always-on service, performs the LLM credential smoke test, syncs then resolves settings.GIT_HOSTS against GIT_SSH_DIR's own ssh_config, opens the PostgreSQL connection pool, establishes the RabbitMQ consume connection, creates the PostgreSQL tables, broadcasts bot_started, re-runs the tasks a prior run left unfinished, starts the optional timed session reset and summary schedules, and starts the background message consumer.
 
     Args:
         shutdown_event (ShutdownSignal):
@@ -154,6 +156,7 @@ def initialise_application(shutdown_event: ShutdownSignal) -> bool:
             _push_bot_started,
             rerun_unfinished_tasks,
             start_session_reset_schedule,
+            start_session_summary_schedule,
             start_queue_consumer
         ], shutdown_event):
             return False
@@ -169,7 +172,7 @@ def terminate_application() -> None:
     """
     Runs application shutdown steps.
 
-    Stops the timed session reset schedule and accepting new messages, allows active session workers to finish their current work, stops every LLM provider's own always-on service, then closes the RabbitMQ and PostgreSQL connections.
+    Stops the timed session reset and summary schedules and accepting new messages, allows active session workers to finish their current work, stops every LLM provider's own always-on service, then closes the RabbitMQ and PostgreSQL connections.
 
     Args:
         None
@@ -181,6 +184,7 @@ def terminate_application() -> None:
         - See README.md for the full shutdown sequence and its design rationale.
     """
     stop_session_reset_schedule()
+    stop_session_summary_schedule()
     stop_queue_consumer()
     shutdown_all_session_workers()
     terminate_llm_services()

@@ -192,7 +192,7 @@ def get_context_usage(llm_type: str, session_dir: Path) -> dict | None:
     else:
         return claude_interface.get_context_usage(session_dir)
 
-def check_compact_allowable(llm_type: str, session_dir: Path) -> bool:
+def check_compact_allowable(llm_type: str, session_dir: Path, min_tokens: int = settings.COMPACT_MIN_TOKENS) -> bool:
     """
     Checks whether the live session anchored to session_dir is large enough to be compacted.
 
@@ -203,15 +203,18 @@ def check_compact_allowable(llm_type: str, session_dir: Path) -> bool:
         session_dir (Path):
             The Call/LLM-scoped leaf directory the session is anchored to.
 
+        min_tokens (int):
+            Smallest context window usage that may be compacted.
+
     Returns:
         bool:
-            True if the session's context window usage is at least settings.COMPACT_MIN_TOKENS; otherwise False, including when the usage is unavailable.
+            True if the session's context window usage is at least min_tokens; otherwise False, including when the usage is unavailable.
     """
     usage = get_context_usage(llm_type, session_dir)
     if usage is None:
         return False
     else:
-        return usage["totalTokens"] >= settings.COMPACT_MIN_TOKENS
+        return usage["totalTokens"] >= min_tokens
 
 async def _send_llm_test_prompt(llm_type: str) -> None:
     """
