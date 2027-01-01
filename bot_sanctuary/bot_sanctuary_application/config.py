@@ -273,9 +273,12 @@ class Settings:
         DEFAULT_SESSION_INBOX_MAX_SIZE                          = 100
         self.SESSION_INBOX_MAX_SIZE                             = get_env_int("SESSION_INBOX_MAX_SIZE", DEFAULT_SESSION_INBOX_MAX_SIZE)
         self.SESSION_DIR                                        = self.DATA_DIR / "sessions"
+        # An unfinished task older than this is not re-run at startup.
+        DEFAULT_TASK_RERUN_MAX_AGE_SECONDS                      = 86400
+        self.TASK_RERUN_MAX_AGE_SECONDS                         = get_env_int("TASK_RERUN_MAX_AGE_SECONDS", DEFAULT_TASK_RERUN_MAX_AGE_SECONDS)
 
         # Media Attachments (see utils_session/media_download.py, §19 "Media attachments", CODE_TODO.md)
-        # Downloaded attachments live in <SESSION_DIR>/<session_id>/<SESSION_FILES_DIRNAME>/, a sibling of the per-Call chat directories, so clear_session_directory() and the startup sweep remove them with the session. Fixed layout, not environment-driven.
+        # Downloaded attachments live in <SESSION_DIR>/<session_id>/<SESSION_FILES_DIRNAME>/, a sibling of the per-Call chat directories, so clear_session_directory() removes them with the session. Fixed layout, not environment-driven.
         # MEDIA_MAX_BYTES defaults to Telegram's own 20 MB bot download limit.
         # MEDIA_DOWNLOAD_TIMEOUT_SECONDS bounds both a single network read and one attempt's total time.
         # MEDIA_DOWNLOAD_MAX_ATTEMPTS is the total number of attempts including the first. 1 disables retrying. Only transient failures are retried, never a timeout.
@@ -321,7 +324,7 @@ class Settings:
         # nested inside it - shared by every LLM provider/Call (not per-provider, unlike bot_directory), one
         # subdirectory per repository, named after the repository it was pulled from (Phase 2, not yet built).
         # Lifetime is the application's own - the entire lifetime of the deployment until an admin destroys it
-        # directly on the host, never wiped by clear_all_session_directories() or any other startup/reset sweep
+        # directly on the host, never wiped by clear_session_directory() or any session reset
         # the way SESSION_DIR's own children are - see main.py's own WORKSPACE_DIR.mkdir() call and
         # utils_session/session_worker.py's own header Notes for the explicit exemption.
         # In dev, this already persists on the host for free, since compose.dev.yml bind-mounts the whole

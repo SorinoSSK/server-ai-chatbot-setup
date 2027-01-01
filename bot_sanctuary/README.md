@@ -12,7 +12,7 @@ Python application root is located at `bot_sanctuary/bot_sanctuary_application`.
 - Depends on RabbitMQ for internal messaging.
 - Four LLM providers are wired, each with its own credential pair: `claude` (Claude Agent SDK), `codex`/`deepseek`/`qwen` (direct REST call to each provider's own OpenAI-compatible endpoint). More than one can be configured at once. `claude` supports OAuth login via its own CLI, installed natively in the image; `codex`/`deepseek`/`qwen` are API-key-only - Codex's own OAuth path is not developed, see `CODE_TODO.md`.
 - Optionally depends on an SMTP relay for `gateway_alert` alerting - inert until configured.
-- Depends on PostgreSQL for a durable, once-per-day throttle on `gateway_alert` notifications, and for crash-recovery task tracking. It must be reachable at startup, but an outage while running does not stop replies.
+- Depends on PostgreSQL for a durable, once-per-day throttle on `gateway_alert` notifications, and for tracking unfinished tasks. It must be reachable at startup, but an outage while running does not stop replies.
 
 ### Project Structure
 
@@ -25,7 +25,7 @@ Python application root is located at `bot_sanctuary/bot_sanctuary_application`.
 - `utilities/utils_calls/` - the multi-agent "Call" model (Chat/Architect/Coder/Review/Documentation) and its handoff router.
 - `utilities/utils_queue/` - RabbitMQ connection lifecycle and inbound message dispatch.
 - `utilities/utils_smtp/` - SMTP send/test capability for alerting.
-- `utilities/utils_postgres/` - PostgreSQL connection pool lifecycle, table creation, and the queue for a full pool. `active_task.py` holds the crash-recovery task records and `alert_throttle.py` the `gateway_alert` notification throttle. Always use `request_postgres_connection()` in a `with` block.
+- `utilities/utils_postgres/` - PostgreSQL connection pool lifecycle, table creation, and the queue for a full pool. `active_task.py` holds the unfinished task records and `alert_throttle.py` the `gateway_alert` notification throttle. Always use `request_postgres_connection()` in a `with` block.
 - `utilities/utils_session/` - the per-session worker registry (`SessionWorker`).
 - `libraries/` - per-provider, per-Call persona files.
 - `data/logs/` - runtime log output.
@@ -36,7 +36,7 @@ Python application root is located at `bot_sanctuary/bot_sanctuary_application`.
 
 1. Ensure `DATA_DIR`/`SESSION_DIR` exist and configure logging.
 2. Register `SIGINT`/`SIGTERM` handlers.
-3. `initialise_application()` first clears every leftover on-disk session directory (and any live LLM session anchored to one) unconditionally - see `utils_session/session_worker.py::clear_all_session_directories()` - then starts every LLM provider's own always-on service, if it has one (today, only Claude's `claude_session_service.py`, and only if Claude is configured for OAuth access - see `utils_agents/agent_interface.py::initialise_llm_services()`), runs a startup LLM credential smoke test, opens the PostgreSQL connection pool and then the RabbitMQ consume connection (each retrying indefinitely until reachable), creates any missing PostgreSQL table, publishes an unconditional `bot_started` event (`{"type": "bot_started"}`, no other fields - fired on every startup regardless of cause, crash or routine redeploy alike, so `telegram_gateway` can resolve any session_reset it's still holding for this application), runs the crash-recovery sweep, starts the optional daily timed session reset schedule (`SESSION_RESET_TIME`, if configured - see "Session Reset" under Environment Variables below), then starts the background consumer thread.
+3. `initialise_application()` starts every LLM provider's own always-on service, if it has one (today, only Claude's `claude_session_service.py`, and only if Claude is configured for OAuth access - see `utils_agents/agent_interface.py::initialise_llm_services()`), runs a startup LLM credential smoke test, opens the PostgreSQL connection pool and then the RabbitMQ consume connection (each retrying indefinitely until reachable), creates any missing PostgreSQL table, publishes an unconditional `bot_started` event (`{"type": "bot_started"}`, no other fields - fired on every startup regardless of cause, crash or routine redeploy alike, so `telegram_gateway` can resolve any session_reset it's still holding for this application), re-runs the tasks a prior run left unfinished (see "Task tracking" below), starts the optional daily timed session reset schedule (`SESSION_RESET_TIME`, if configured - see "Session Reset" under Environment Variables below), then starts the background consumer thread.
 4. The main thread blocks until a shutdown signal is received.
 
 If PostgreSQL or RabbitMQ is lost after the first connection but before startup finishes, the step that failed is retried without a limit, and completed steps are not repeated.
@@ -57,7 +57,7 @@ A message is acked once successfully registered with its `SessionWorker`, not on
 
 Each `SessionWorker` is a long-lived, per-`session_id` thread with its own inbox and its own RabbitMQ publish connection. It coalesces whatever is already queued into one combined turn rather than firing one turn per message, closing out every task_id in a batch except the last immediately. The last task_id's combined text is then run through `utils_calls/turn_handler.py::run_turn()` (Chat Call only, no handoff yet) and the outcome published via `utils_agents/agent_tools.py::execute_tool()` - a reply as `text` followed by `completed`, a pipeline failure as `error`, and a reply that itself fails validation/publish falling back to `error` too, so a task_id is never left silently open.
 
-Crash recovery: every accepted `task_id` is durably recorded in PostgreSQL before it enters the worker's inbox, and cleared once resolved - including the final task_id of a coalesced batch now that the pipeline above actually closes it out. At startup, before the consumer starts, any still-recorded tasks are grouped by session and a `session_reset` is requested per session.
+Task tracking: every accepted `task_id` is durably recorded in PostgreSQL with its message before it enters the worker's inbox (media URLs are left out, since they embed the bot token), and cleared as soon as its reply or error is published. A poll or a reply with buttons is cleared too, although its task stays open on `telegram_gateway`'s side - the user's answer records it again. At startup, before the consumer starts, every task still recorded is re-run once, with a session's tasks combined into one turn. A task that was already re-run, is older than `TASK_RERUN_MAX_AGE_SECONDS`, or has no saved message is closed with an `error` asking the user to send it again. A message RabbitMQ redelivers because it was recorded but never acknowledged is skipped.
 
 #### Global Session Reset
 
@@ -144,12 +144,12 @@ Exits `0` on success, `1` on failure - check the container logs either way for d
 - The `gateway_alert` throttle fails open on a PostgreSQL outage, favouring alert availability over perfect throttling.
 - A failed PostgreSQL call is retried, then logged and never raised, so an outage does not interrupt a reply.
 - `SessionWorker` has three stop paths: `stop()` abandons queued work immediately (currently unused, kept as a documented primitive), `shutdown()` drains it fully with no further action (used at application shutdown), and `retire()` drains it fully - including anything already in progress - and then permanently removes the session, clears its on-disk directory, and terminates any live LLM session anchored to it (used both by a global session reset and by a per-chat `session_cleared` confirmation).
-- Every on-disk session directory is also cleared unconditionally on every `bot_sanctuary` startup (`clear_all_session_directories()`, the first step of `initialise_application()`), not only on an explicit reset.
+- On-disk session directories are kept across a `bot_sanctuary` restart, so each chat continues where it stopped. They are cleared only by a session reset.
 - A session's on-disk directory is laid out `SESSION_DIR/<session_id>/<call_type>/<llm_type>` (e.g. `.../chat/claude`) - a stable root per `session_id`, with one leaf subdirectory per Call/LLM-provider combination actually used for it, rather than a single directory per session. This is what lets two different Calls (or the same LLM reused by two different Calls) each keep their own isolated Claude working-directory/session anchor for the same `session_id`, once handoff between Calls is wired (see `CODE_TODO.md`).
 - A global session reset's accept/reject decision is a single in-memory flag - whether an earlier sweep is still draining - not a comparison against the requesting admin or request identity; any request arriving while one is in progress is rejected the same way regardless of who or what triggered it.
 - All wall-clock timing - log timestamps, `SESSION_RESET_TIME` scheduling, throttle timestamps - is anchored to one configurable timezone (`TZ`) via a single shared time-retrieval helper, rather than each module reading the container's own local time independently.
 - Claude's own credential (OAuth token or API key) is bridged into the SDK's expected environment variable exactly once, at startup, rather than resolved on every call.
-- Claude's own session continuity uses an explicit `resume=<session_id>` marker captured from each call's own result, since `continue_conversation=True` was found empirically unreliable across separate SDK calls.
+- Claude's own session continuity uses an explicit `resume=<session_id>` marker captured from each call's own result, since `continue_conversation=True` was found empirically unreliable across separate SDK calls. This applies to both OAuth and API key access. A new persistent client resumes from the marker, or starts a fresh conversation if it cannot, so `~/.claude` must be writable.
 - `claude_session_service.py` maintains one persistent Claude client per generation directory, never pooled or shared across sessions, which is what guarantees prompt-cache isolation between different sessions.
 - A Claude library file change is detected by re-parsing it fresh on every turn and comparing it against the client's own stored persona, reconnecting only on an actual change.
 
@@ -157,7 +157,9 @@ Exits `0` on success, `1` on failure - check the container logs either way for d
 
 - The agent Call pipeline is Chat-only for now - no handoff between Calls, no whitelist/access-tier enforcement, and no LLM-decided tool-calling (a reply is always sent as plain "text", never chosen by the LLM itself from `utils_agents/agent_tools.py`'s tool set) - see `CODE_TODO.md`.
 - `gateway_alert` notification is dispatched synchronously on the RabbitMQ consumer thread.
-- The crash-recovery startup sweep still over-triggers for any task predating this pipeline (or from an application version that never wired it) - `mark_task_complete()` is now called for a coalesced batch's final task_id too, on every exit path that actually closes it out on `telegram_gateway`'s side, but this only takes effect going forward.
+- If the application crashes while answering a coalesced batch, only the last message is re-run. The earlier ones are lost without a notice, because their records are removed when the turn starts - see `CODE_TODO.md`.
+- A crash between publishing a reply and removing its record causes the task to be answered twice.
+- A re-run does not include media, since media URLs are not saved.
 - The `gateway_alert` throttle window is a rolling cooldown, not a calendar-day reset.
 - `qwen_interface.py`'s endpoint/model are unconfirmed assumptions, not verified against a real account.
 - `codex_interface.py`'s accepted `reasoning_effort` values per model, and its previous_response_id-rejection detection, are unconfirmed against a real account.
@@ -245,6 +247,7 @@ Exits `0` on success, `1` on failure - check the container logs either way for d
 |---------|---------|
 | SESSION_INBOX_MAX_SIZE | Bounds each `SessionWorker`'s own inbox (default 100). |
 | SESSION_SHUTDOWN_TIMEOUT_SECONDS | Maximum seconds to wait for each `SessionWorker` to finish on shutdown (default 30, `0` waits indefinitely). |
+| TASK_RERUN_MAX_AGE_SECONDS | An unfinished task older than this is not re-run at startup (default 86400, matching `telegram_gateway`'s own task expiry). |
 
 #### Media Attachments
 
@@ -289,15 +292,14 @@ flowchart TD
     Signals --> Init["initialise_application()"]
 
     subgraph INIT["Startup"]
-        Init --> SessionWipe["clear_all_session_directories() - wipes every leftover SESSION_DIR entry + terminates any live LLM session anchored to one"]
-        SessionWipe --> LLMServices["initialise_llm_services() - starts each provider's own always-on service, if any (today, Claude's claude_session_service.py, gated on OAuth)"]
+        Init --> LLMServices["initialise_llm_services() - starts each provider's own always-on service, if any (today, Claude's claude_session_service.py, gated on OAuth)"]
         LLMServices --> LLMTest["test_llm_tokens() - smoke test per configured provider"]
         LLMTest --> PG["initialise_postgres_connection() - retries until reachable"]
         PG --> RMQ["initialise_rabbitmq_connection() - retries until reachable"]
         RMQ --> Tables["initialise_database() - creates any missing table"]
         Tables --> BotStarted["_push_bot_started() - publish {type: bot_started}, best-effort"]
-        BotStarted --> Resync["resync_orphaned_sessions() - request session_reset per orphaned session"]
-        Resync --> Schedule["start_session_reset_schedule() - no-op unless SESSION_RESET_TIME is set"]
+        BotStarted --> Rerun["rerun_unfinished_tasks() - re-run each unfinished task once, or ask the user to resend it"]
+        Rerun --> Schedule["start_session_reset_schedule() - no-op unless SESSION_RESET_TIME is set"]
         Schedule --> Consumer["start_queue_consumer()"]
     end
 

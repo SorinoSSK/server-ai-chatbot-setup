@@ -38,8 +38,7 @@
 #     OpenAI's own server-side retention window, which this module does not rely on being any particular
 #     length - unconfirmed, see CODE_TODO.md.
 #   - The local marker file (_SESSION_MARKER_FILENAME) lives inside session_dir, so
-#     utils_session/session_worker.py's existing whole-directory clearing (clear_all_session_directories() at
-#     every application startup, and clear_session_directory() on a telegram_gateway-triggered session_reset)
+#     utils_session/session_worker.py's existing whole-directory clearing (clear_session_directory() on a session reset)
 #     already removes it for free - no new clearing logic needed, same conclusion already reached for Claude's/
 #     DeepSeek's/Qwen's own marker/transcript files.
 #   - The local TTL is a plain day-count cutoff and is not aligned to settings.SESSION_RESET_TIME - the

@@ -473,11 +473,11 @@ def execute_repository_pull(publisher: "RabbitMQPublisher", session_id: str, tas
     if tool_error is not None:
         logger.error(f"session_id={session_id}: failed to publish repository pull outcome for task_id={task_id} - {tool_error}")
     else:
+        mark_task_complete(task_id)
         completed_error = agent_tools.execute_completed(publisher, task_id, session_id)
         if completed_error is not None:
             logger.error(f"session_id={session_id}: repository pull outcome published for task_id={task_id}, but failed to close it out with completed - {completed_error}. task_id remains open until a future session reset.")
         else:
-            mark_task_complete(task_id)
             logger.info(f"session_id={session_id}: closed task_id={task_id} after a repository pull attempt (raw_url={reference.raw_url!r}).")
 
 # =============================================================================

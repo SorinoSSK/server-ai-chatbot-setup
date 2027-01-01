@@ -5,14 +5,13 @@
 # Created On  : 2026-09-06
 #
 # Features    :
-#   - Startup sweep clearing every leftover on-disk session directory, ahead of everything else.
 #   - Starts/stops every LLM provider's own always-on service, ahead of the LLM credential smoke test.
 #   - One-off LLM credential smoke test performed during startup.
 #   - One-off git host sync (generating any newly-needed deploy keypair/ssh_config Host block) then resolution/diagnostic performed during startup (settings.GIT_HOSTS against GIT_SSH_DIR's own ssh_config).
 #   - PostgreSQL connection pool initialisation and table creation.
 #   - RabbitMQ consume connection and background consumer lifecycle management.
-#   - Unconditional bot_started broadcast on every startup, ahead of crash recovery.
-#   - Crash-recovery sweep for sessions left dangling by a prior run.
+#   - Unconditional bot_started broadcast on every startup.
+#   - Re-run of every task a prior run left unfinished.
 #   - Starts the optional daily timed global session reset, if configured.
 #   - Graceful shutdown of active session workers ahead of connection teardown, then the LLM services above.
 #
@@ -47,8 +46,7 @@ from .utils_queue.queue import (
 from .utils_postgres.database import initialise_postgres_connection, initialise_database, close_postgres_connection
 from .utils_workspace.git_hosts import sync_git_hosts, resolve_git_hosts
 from .utils_session.session_worker import (
-    clear_all_session_directories,
-    resync_orphaned_sessions,
+    rerun_unfinished_tasks,
     shutdown_all_session_workers,
     start_session_reset_schedule,
     stop_session_reset_schedule
@@ -68,7 +66,7 @@ def _push_bot_started() -> None:
     """
     Publishes an unconditional bot_started event to telegram_gateway on every application startup.
 
-    Fired regardless of cause - a genuine crash-recovery restart or a routine redeploy alike - since either way this application has no memory of what it was doing before.
+    Fired regardless of cause - a genuine crash-recovery restart or a routine redeploy alike - since either way this application has lost any session reset sweep that was in progress.
 
     Args:
         None
@@ -77,7 +75,7 @@ def _push_bot_started() -> None:
         None
 
     Notes:
-        - Fired once RabbitMQ connectivity is already confirmed, ahead of the crash-recovery sweep.
+        - Fired once RabbitMQ connectivity is already confirmed.
         - Best-effort and non-fatal - a failed publish is logged and startup proceeds regardless.
     """
     publisher = RabbitMQPublisher()
@@ -125,7 +123,7 @@ def initialise_application(shutdown_event: ShutdownSignal) -> bool:
     """
     Runs application startup steps.
 
-    Starts every LLM provider's own always-on service, performs the LLM credential smoke test, syncs then resolves settings.GIT_HOSTS against GIT_SSH_DIR's own ssh_config, opens the PostgreSQL connection pool, establishes the RabbitMQ consume connection, creates the PostgreSQL tables, broadcasts bot_started, recovers any sessions left dangling by a prior run, starts the optional timed session reset schedule, and starts the background message consumer.
+    Starts every LLM provider's own always-on service, performs the LLM credential smoke test, syncs then resolves settings.GIT_HOSTS against GIT_SSH_DIR's own ssh_config, opens the PostgreSQL connection pool, establishes the RabbitMQ consume connection, creates the PostgreSQL tables, broadcasts bot_started, re-runs the tasks a prior run left unfinished, starts the optional timed session reset schedule, and starts the background message consumer.
 
     Args:
         shutdown_event (ShutdownSignal):
@@ -141,8 +139,6 @@ def initialise_application(shutdown_event: ShutdownSignal) -> bool:
         - See README.md for the full startup sequence and its design rationale.
     """
     try:
-        clear_all_session_directories()
-
         initialise_llm_services()
         test_llm_tokens()
 
@@ -156,7 +152,7 @@ def initialise_application(shutdown_event: ShutdownSignal) -> bool:
         elif not _run_startup_steps([
             initialise_database,
             _push_bot_started,
-            resync_orphaned_sessions,
+            rerun_unfinished_tasks,
             start_session_reset_schedule,
             start_queue_consumer
         ], shutdown_event):

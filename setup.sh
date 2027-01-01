@@ -36,8 +36,6 @@ get_masked_config_variables()
     echo "CHATBOT_TELEGRAM_ALLOWED_CHAT_IDS"
     echo "CHATBOT_SESSION_RESET_ALLOWED_CHAT_IDS"
     echo "CHATBOT_NAME"
-    echo "CHATBOT_REDIS_USERNAME"
-    echo "CHATBOT_REDIS_PASSWORD"
     echo "CHATBOT_LLM_CHAT_TYPE"
     echo "CHATBOT_LLM_ARCHITECT_TYPE"
     echo "CHATBOT_LLM_CODER_TYPE"
@@ -56,8 +54,6 @@ get_masked_config_variables()
     echo "CHATBOT_SMTP_TO_EMAIL"
     echo "CHATBOT_SMTP_USERNAME"
     echo "CHATBOT_SMTP_PASSWORD"
-    echo "CHATBOT_BOT_SANCTUARY_REDIS_USERNAME"
-    echo "CHATBOT_BOT_SANCTUARY_REDIS_PASSWORD"
     echo "CHATBOT_POSTGRES_USERNAME"
     echo "CHATBOT_POSTGRES_PASSWORD"
 }
@@ -174,6 +170,7 @@ run_dev()
 {
     cp ./config.ini ./.env
     create_application_data_path
+    bs_set_bot_directory_owner "${DEV_PATH}/${CHATBOT_BOT_SANCTUARY_PATH_NAME}/bot_directory"
     tg_dev_remove_docker
     bs_dev_remove_docker
     docker compose -f compose.dev.yml up -d

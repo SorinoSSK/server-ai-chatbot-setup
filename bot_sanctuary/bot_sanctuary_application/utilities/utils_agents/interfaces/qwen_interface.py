@@ -33,8 +33,7 @@
 #     7-day TTL, this module never sees or stores the actual conversation content itself, only the response id.
 #   - The local marker file (_SESSION_MARKER_FILENAME) lives inside session_dir, the same directory
 #     claude_interface.py's own .claude_session_id marker lives in for the Claude-backed "chat" Call - so
-#     utils_session/session_worker.py's existing whole-directory clearing (clear_all_session_directories() at
-#     every application startup, and clear_session_directory() on a telegram_gateway-triggered session_reset)
+#     utils_session/session_worker.py's existing whole-directory clearing (clear_session_directory() on a session reset)
 #     already removes it for free. No new clearing logic was added anywhere for this - see CODE_TODO.md.
 #   - The local TTL (settings.QWEN_SESSION_TTL_DAYS, default 2) is deliberately stricter than DashScope's own
 #     7-day server-side context TTL, and is treated as an absolute session age from the marker's own original

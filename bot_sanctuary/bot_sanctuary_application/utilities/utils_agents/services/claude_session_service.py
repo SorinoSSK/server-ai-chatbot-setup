@@ -13,7 +13,8 @@
 # Notes       :
 #   - One ClaudeSDKClient per generation directory, never pooled or shared across two different session_dir keys.
 #   - A changed library file mid-generation triggers a reconnect with the new agent definition.
-#   - A broken/crashed client is dropped from the registry and rebuilt fresh on its next use.
+#   - A new client resumes the session_id remembered in its directory, so a conversation survives a lost client.
+#   - A broken/crashed client is dropped from the registry and rebuilt on its next use.
 #   - A caller timeout evicts the corresponding registry entry, so the next call always builds a fresh client.
 #   - Registry entries are bounded by session reset, not by an idle timeout.
 #   - Library-file loading/parsing (parse_agent()) lives in agent_persona.py, not this module - moved out
@@ -144,6 +145,33 @@ async def _drop_entries_under(root: Path) -> None:
     for entry in entries:
         await _disconnect_entry(entry)
 
+async def _connect_client(session_dir: Path, agent: AgentPersona, resume_id: str | None) -> ClaudeSDKClient:
+    """
+    Connects a new Claude client anchored to session_dir.
+
+    Args:
+        session_dir (Path):
+            The generation directory used as the client's working directory.
+
+        agent (AgentPersona):
+            The agent definition to connect with.
+
+        resume_id (str | None):
+            The Claude session_id to resume, or None to start a fresh conversation.
+
+    Returns:
+        ClaudeSDKClient:
+            The connected client.
+
+    Raises:
+        Exception:
+            If the client cannot connect, including when resume_id is unknown to Claude.
+    """
+    options = ClaudeAgentOptions(system_prompt=agent.body, tools=agent.tools, allowed_tools=agent.tools, model=agent.model, cwd=str(session_dir), resume=resume_id)
+    client = ClaudeSDKClient(options=options)
+    await client.connect()
+    return client
+
 async def _get_or_create_entry(session_dir: Path) -> _ClientEntry:
     """
     Returns session_dir's own persistent Claude client entry, creating or recreating it if needed.
@@ -159,7 +187,11 @@ async def _get_or_create_entry(session_dir: Path) -> _ClientEntry:
     Notes:
         - A library file change since the entry was created triggers a disconnect-and-recreate.
         - Registry lookup/creation is serialised, so two concurrent first-use requests cannot both create a client.
+        - A new client resumes the session_id remembered in session_dir, or starts a fresh conversation if there is none or it cannot be resumed.
     """
+    # Deferred import, since claude_interface.py imports this module.
+    from ..interfaces.claude_interface import _read_resume_id
+
     key = str(session_dir)
     registry_lock = _get_registry_lock()
     async with registry_lock:
@@ -176,13 +208,20 @@ async def _get_or_create_entry(session_dir: Path) -> _ClientEntry:
             entry = None
 
         if entry is None:
-            # Keeps the conversation in memory only, so compaction does not need to write to ~/.claude.
-            options = ClaudeAgentOptions(system_prompt=agent.body, tools=agent.tools, allowed_tools=agent.tools, model=agent.model, cwd=str(session_dir), extra_args={"no-session-persistence": None})
-            client = ClaudeSDKClient(options=options)
-            await client.connect()
+            resume_id = _read_resume_id(session_dir)
+            try:
+                client = await _connect_client(session_dir, agent, resume_id)
+            except Exception:
+                if resume_id is None:
+                    raise
+                else:
+                    logger.exception(f"Failed to resume Claude session_id={resume_id} for session_dir={session_dir} - starting a fresh conversation instead.")
+                    resume_id = None
+                    client = await _connect_client(session_dir, agent, None)
+
             entry = _ClientEntry(client, agent)
             _clients[key] = entry
-            logger.info(f"Created new persistent Claude client for session_dir={session_dir}.")
+            logger.info(f"Created new persistent Claude client for session_dir={session_dir} (resumed session_id={resume_id}).")
 
         return entry
 
@@ -203,9 +242,12 @@ async def _run_turn(session_dir: Path, prompt: str) -> str | None:
 
     Notes:
         - Serialised per-client for the whole query/response cycle, so two turns never overlap on one client.
-        - Any failure drops this session_dir's entry entirely, so the next call starts completely fresh.
+        - Any failure drops this session_dir's entry entirely, so the next call builds a new client, which resumes the last successful turn's session.
+        - The session_id is remembered after every successful turn.
         - Token usage and ToolUseBlock/ToolResultBlock content are logged for diagnostic purposes only.
     """
+    from ..interfaces.claude_interface import _write_resume_id
+
     try:
         entry = await _get_or_create_entry(session_dir)
         async with entry.lock:
@@ -229,10 +271,12 @@ async def _run_turn(session_dir: Path, prompt: str) -> str | None:
                         f"Claude session service ResultMessage: session_id={message.session_id} "
                         f"num_turns={message.num_turns} is_error={message.is_error} usage={message.usage} session_dir={session_dir}"
                     )
+                    if not message.is_error:
+                        _write_resume_id(session_dir, message.session_id)
 
             return "".join(reply_parts) or (settings.CLAUDE_COMPACTED if compacted else None)
     except Exception:
-        logger.exception(f"Persistent Claude client for session_dir={session_dir} failed - dropping it so the next turn starts a fresh connection instead of reusing a possibly-broken one.")
+        logger.exception(f"Persistent Claude client for session_dir={session_dir} failed - dropping it so the next turn opens a new connection instead of reusing a possibly-broken one.")
         await _drop_entry(session_dir)
         return None
 

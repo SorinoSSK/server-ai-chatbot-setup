@@ -180,6 +180,7 @@ def execute_dispatch_call(publisher: "RabbitMQPublisher", session_id: str, task_
     Notes:
         - A successful reply is published, then closed with "completed" - a poll or a buttons-carrying text reply is left open instead, since a further turn will close it later.
         - A message that fails validation/publish falls back to publishing "error" instead, so task_id is never left silently open.
+        - The task's stored record is removed as soon as a reply or error is published, even if the task itself is left open.
         - See README.md for the full close-out and crash-recovery design.
     """
     dispatch_queue.put({"target_call": _ENTRY_CALL_NAME, "prompt": prompt, "coding_allowed": coding_allowed})
@@ -212,15 +213,16 @@ def execute_dispatch_call(publisher: "RabbitMQPublisher", session_id: str, task_
                 logger.error(f"session_id={session_id}: failed to close task_id={task_id} via the error fallback too - {fallback_error}. task_id remains open until a future session reset.")
             else:
                 mark_task_complete(task_id)
-        elif message.get("type") == "poll" or (message.get("type") == "text" and message.get("buttons")):
-            logger.info(f"session_id={session_id}: published {message['type']} for task_id={task_id} - leaving it open (poll, or a text reply carrying buttons).")
         else:
-            completed_error = agent_tools.execute_completed(publisher, task_id, session_id)
-            if completed_error is not None:
-                logger.error(f"session_id={session_id}: reply published for task_id={task_id}, but failed to close it out with completed - {completed_error}. task_id remains open until a future session reset.")
+            mark_task_complete(task_id)
+            if message.get("type") == "poll" or (message.get("type") == "text" and message.get("buttons")):
+                logger.info(f"session_id={session_id}: published {message['type']} for task_id={task_id} - leaving it open (poll, or a text reply carrying buttons).")
             else:
-                mark_task_complete(task_id)
-                logger.info(f"session_id={session_id}: closed task_id={task_id} after publishing its reply.")
+                completed_error = agent_tools.execute_completed(publisher, task_id, session_id)
+                if completed_error is not None:
+                    logger.error(f"session_id={session_id}: reply published for task_id={task_id}, but failed to close it out with completed - {completed_error}. task_id remains open until a future session reset.")
+                else:
+                    logger.info(f"session_id={session_id}: closed task_id={task_id} after publishing its reply.")
 
 def execute_session_compact(publisher: "RabbitMQPublisher", session_id: str, task_id: str, session_dir: Path) -> None:
     """
@@ -265,6 +267,8 @@ def execute_session_compact(publisher: "RabbitMQPublisher", session_id: str, tas
     tool_error = agent_tools.execute_tool(publisher, task_id, session_id, {"type": "text", "text": text})
     if tool_error is not None:
         logger.error(f"session_id={session_id}: failed to publish the compaction reply for task_id={task_id} - {tool_error}")
+    else:
+        mark_task_complete(task_id)
 
     completed_error = agent_tools.execute_completed(publisher, task_id, session_id)
     if completed_error is not None:

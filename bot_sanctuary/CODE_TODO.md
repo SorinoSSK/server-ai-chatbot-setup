@@ -31,7 +31,7 @@ Condensed on 2026-12-28 from a longer record. Obsolete items were removed, and d
 | 17 | API retry and billing errors | 🟡 Ongoing | Claude billing (BS-16) |
 | 18 | Codex interface | 🟡 Ongoing | Optional items only |
 | 19 | Media attachments | 🟡 Ongoing | Test the download layer (BS-21) |
-| 20 | Persistent sessions, workspace and memory | 🟡 Ongoing | Rebuild and start without Redis (BS-39), approve the rest (BS-33) |
+| 20 | Persistent sessions, workspace and memory | 🟡 Ongoing | Test the live bot without Redis (BS-39), approve the rest (BS-33) |
 | 21 | Start-up and shutdown concerns | 🟡 Ongoing | Publish retry (BS-54) |
 | 22 | Session compaction ("gather thoughts") | 🟡 Ongoing | Measure a long chat (BS-55) |
 
@@ -66,8 +66,7 @@ Condensed on 2026-12-28 from a longer record. Obsolete items were removed, and d
 | BS-31 | P2 | DECIDE | Video handling per provider | 19 |
 | BS-32 | P2 | CHECK | Qwen's media input schema | 19 |
 | BS-46 | P2 | TEST | Trial the note tools on the installed Claude SDK (blocked by BS-33) | 20 |
-| BS-39 | P2 | BUILD | Rebuild and start the sanctuary without Redis, then remove the Redis container (switch-over blocked by BS-47) | 20 |
-| BS-57 | P2 | DECIDE | Whether to send a reset at every startup | 20 |
+| BS-39 | P2 | BUILD | Test the live bot after the switch-over, then delete the Redis data folder | 20 |
 | BS-47 | P2 | TEST | Write test of the SSD, and a real reboot with Postgres on it | 20 |
 | BS-40 | P2 | BUILD | Sessions and unfinished tasks survive a restart (blocked by BS-39 and BS-33) | 20 |
 | BS-41 | P2 | BUILD | Per-chat workspace, notes and memory (blocked by BS-40 and BS-46, and by TG-11) | 20 |
@@ -93,7 +92,7 @@ P3 items are listed only in their own sections.
 
 **Behaviour**
 - The application talks to Claude through the SDK. The CLI is for administrator use, such as `claude setup-token`.
-- `bot_directory/claude` is mounted to `~/.claude`, so that an administrator's login survives a container being recreated. On 2026-12-31 the folder was found empty and owned by `root`, so the application cannot write to it. OAuth chats are kept in memory only (section 22).
+- `bot_directory/claude` is mounted to `~/.claude`, so that an administrator's login survives a container being recreated. On 2026-12-31 the folder was found empty and owned by `root`, so the application cannot write to it. No script created it, so Docker most likely did, as `root`. Since 2027-01-01, `bs_set_bot_directory_owner()` in `bot_sanctuary/setup.sh` creates the folder if it is missing and gives it to UID and GID 1000, the container's user. It runs each time either `setup.sh` starts the dev container, and uses `sudo` only when something has the wrong owner. Starting Compose by hand skips it. The live folder was confirmed writable the same day, and OAuth chats are saved there (section 20, BS-40).
 - `libraries/claude/chat.json` asks for `sonnet`, so the SDK version decides the model. It was Sonnet 5 on 0.2.152 and is Sonnet 5.5 on 0.2.199.
 - Codex, DeepSeek and Qwen are called over REST and need no CLI.
 - In the dev deployment, cloned repositories have their own volume at `sanctuary/repositories/` under `CHATBOT_DATA_PATH` (`/mnt/rpi_pool/applications/ai_bots`). Each service has a log volume, at `sanctuary/` and `gateway/` under `CHATBOT_LOGS_PATH` (`/mnt/rpi_pool/applications/ai_bots/logs`). Sessions and Git SSH keys stay in the repository's `data` folder. The gateway has no data volume because it only writes logs. Notes and images will also go under `sanctuary/` once they are built (section 20). The root `setup.sh` creates the folders, owned by the user who ran it, even through `sudo`. The standalone `setup.sh` in each service still uses the `data` folder in the repository for everything.
@@ -138,7 +137,7 @@ P3 items are listed only in their own sections.
 - A session handles one turn at a time, in arrival order. Messages already waiting are combined into one turn. Every task except the last is closed silently, and the last one receives the reply.
 - A message is acknowledged once it is in the worker's inbox. A full inbox (100 by default) rejects the newest message, which is retried a limited number of times.
 - Workers stop in three ways: `stop()` abandons queued work, `shutdown()` finishes it, and `retire()` finishes it and then clears the session.
-- At every startup all session directories are deleted, and any unfinished task triggers a `session_reset`. Section 20 replaces both.
+- Session directories are kept across a restart. Until 2027-01-01 every startup deleted them all, and any unfinished task triggered a `session_reset` (section 20, BS-40).
 
 **Why**
 - A `pika` connection belongs to one thread, so sharing one between workers is unsafe.
@@ -539,9 +538,9 @@ P3 items are listed only in their own sections.
 - Tested in a separate Compose project: start-up with each dependency missing, a Postgres restart, a wrong password, a stop while waiting, both services on the shared login, and data surviving `down --volumes`. It has run in the live deployment since the evening of 2026-12-28, and both services connected to Postgres there.
 
 **Behaviour today**
-- Every startup deletes all session directories, so each restart begins new conversations.
-- One unfinished task at startup causes a reset of every chat, because the gateway applies `session_reset` to all of them.
-- The persistent Claude client never passes `resume=`, so losing it also loses the conversation.
+- Session directories are kept across a restart, so each chat continues where it stopped. Until 2027-01-01 every startup deleted them all.
+- An unfinished task no longer affects other chats. Until 2027-01-01 one unfinished task at startup reset every chat, because the gateway applies `session_reset` to all of them. The task itself is re-run once.
+- Since 2027-01-01, the persistent Claude client saves its chat to `~/.claude` and its session ID to `.claude_session_id` in the session directory after each successful turn. A new client resumes from that ID, or starts a fresh chat if it cannot. A lost client, a timeout or a restart therefore no longer loses the conversation.
 
 **Proposed behaviour**
 - Conversations and unfinished tasks are stored in Postgres and continue after a restart.
@@ -684,12 +683,12 @@ Rules that apply to step 5:
 - Each function repeats its `with request_postgres_connection()` block a limited number of times after an `OperationalError`, then returns its usual failure value. The settings for this replace `REDIS_TASK_MAX_ATTEMPTS` and `REDIS_TASK_RETRY_DELAY`.
 - The retry is the gateway's `retry_on_connection_error()`, with the same settings: `DB_QUERY_MAX_ATTEMPTS` (3) and `DB_QUERY_RETRY_DELAY_SECONDS` (1). The gateway's functions then raise the error, while these return their failure value through `return_on_failure()`, because their callers do not catch errors.
 - `gateway_recover` clears the count and the last email time in one update.
-- `sanctuary_active_tasks` holds no message text, so it shows that a task was interrupted but cannot run it again. BS-40 adds that.
+- `sanctuary_active_tasks` held no message text, so it showed that a task was interrupted but could not run it again. Since 2027-01-01 (BS-40), `payload` holds the task's messages as a JSON list and `attempts` counts its re-runs. Both are added with `ALTER TABLE ... ADD COLUMN IF NOT EXISTS`, because the table already existed. Media URLs are blanked before saving, because they contain the bot token. The message is passed to `mark_task_active()` by keyword, because `return_on_failure()` logs positional arguments and would put the text in the log.
 
 **Step 5: points to note**
 - **Why 5.1.4 was needed.** A task used to enter the inbox first and be recorded second. A task that finished in between left a record that nothing removed, and the next startup then reset every chat. A wait in the queue would have made that gap longer.
-- **What the records are for.** They are read only at startup, to decide whether to ask for a reset. A restart always loses every chat, so with no task open they are lost without a notice. Sending a reset at every startup instead, which would make the records unnecessary, was suggested on 2026-12-31 and is not decided (BS-57).
-- **A record can still outlive its task.** If deleting it fails after every retry, the next startup resets every chat, as today. BS-40 removes that reset.
+- **What the records are for.** They were read only at startup, to decide whether to ask for a reset. That reset was removed on 2027-01-01. They now decide which tasks to re-run, and `get_unfinished_tasks()` replaced `sweep_orphaned_sessions()` (BS-40).
+- **A record can still outlive its task.** If deleting it fails after every retry, it stays in the table, and the next startup answers that task again (BS-40).
 - **The alert count can be one too high** after a lost commit. It only appears in the log.
 - **No clean-up thread is needed here.** The gateway's clean-up thread and the reasons are in `telegram_gateway/CODE_TODO.md` section 15 (TG-15).
 
@@ -701,18 +700,18 @@ Added from the existing plan, so that the end of the move can be tracked too.
   - 🔴 6.1.1 Pass the SSD write test (BS-47).
   - 🔴 6.1.2 Finish and test steps 1 to 5 in a separate Compose project.
   - 🔴 6.1.3 Decide whether to copy existing sessions (`telegram_gateway/CODE_TODO.md` section 15).
-- 🔴 **Step 6.2** Switch over.
-  - 🔴 6.2.1 Wait until no task is open.
-  - 🔴 6.2.2 Switch both services in the same restart.
+- 🟡 **Step 6.2** Switch over.
+  - 🔴 6.2.1 Wait until no task is open. Unverified: whether a task was open at the switch-over was not checked.
+  - 🟢 6.2.2 Switch both services in the same restart. Done on 2027-01-01 at 09:55. Neither image contains the `redis` package, both services started without Redis, and all 7 tables exist. It was done before the SSD write test (BS-47).
   - 🔴 6.2.3 Send a message, a draft, a poll and a reset on the live bot, then restart both services and check that the state is kept.
 - 🟢 **Step 6.3** Remove Redis from the code. Done in both services on 2026-12-31, before the live switch-over.
   - 🟢 6.3.1 Delete `utils_redis/` in both services, along with the `REDIS_*` settings and the start and stop calls.
   - 🟢 6.3.2 Remove `redis` from both `requirements.txt` files.
   - 🟢 6.3.3 Correct the comments and docstrings that mention Redis.
 - 🟡 **Step 6.4** Remove Redis from the deployment.
-  - 🟡 6.4.1 Remove the service, its volume and the `depends_on` entries from `compose.dev.yml`. All were removed from the file on 2026-12-31, with the health check and both accounts. The running `chatbot-redis` container is still needed by the old code in memory, so it is removed at the switch-over.
-  - 🟡 6.4.2 Remove its variables from `config_sample.ini` and the three `setup.sh` files. Done on 2026-12-31, except for four names in the main `setup.sh`. Its list decides which values are masked when `config_sample.ini` is generated from `config.ini`, so removing them first would copy the real Redis passwords into the sample. Delete the Redis section from `config.ini`, then those four names.
-  - 🔴 6.4.3 Keep the Redis data folder until the new version has run well, then delete it by hand.
+  - 🟢 6.4.1 Remove the service, its volume and the `depends_on` entries from `compose.dev.yml`. All were removed from the file on 2026-12-31, with the health check and both accounts. You removed the running `chatbot-redis` container on 2027-01-01.
+  - 🟢 6.4.2 Remove its variables from `config_sample.ini` and the three `setup.sh` files. Done on 2026-12-31, except for four names in the main `setup.sh`. Its list decides which values are masked when `config_sample.ini` is generated from `config.ini`, so removing them first would have copied the real Redis passwords into the sample. On 2027-01-01 the Redis section was deleted from `config.ini`, then those four names, and `.env` was copied from `config.ini` again.
+  - 🔴 6.4.3 Keep the Redis data folder (`~/ai_chat_bot/redis`) until the new version has run well, then delete it by hand. The Docker volume `server-ai-chatbot-setup_redis_data`, which points to it, and the `redis:7.4-alpine` image can go at the same time.
 - 🟢 **Step 6.5** Update the documents.
   - 🟢 6.5.1 Update both `README.md` files, `telegram_gateway/CODE_SEQUENCE_DIAGRAM.md` and `AI_AGENT_ARCHITECTURE.md`. Done on 2026-12-31. `Architectural_ReferBack.txt` still mentions Redis, because it records an earlier discussion.
   - 🟢 6.5.2 Leave `telegram_gateway/CODE_NON_COMPLIANCE.md` to its owner, because it is a protected record.
@@ -756,10 +755,11 @@ Added from the existing plan, so that the end of the move can be tracked too.
 - 🔴 **P1 · DECIDE** [BS-33] Approve the remaining stages and settle decisions 2 to 4 above.
 - 🔴 **P2 · TEST** [BS-46] Trial the note tools on Claude SDK 0.2.199 before building on them.
 - 🟢 **P2 · BUILD** [BS-49] Create the 2 tables at startup. Done on 2026-12-31 (step 4). The gateway half is TG-14.
-- 🟡 **P2 · BUILD** [BS-39] Write the 3 key behaviours, then stop using Redis. Redis is gone from the code, the Compose file and the documents since 2026-12-31. The image rebuild, a live start and the clean-up of `config.ini` remain (step 6). The gateway half is TG-12.
-- 🔴 **P2 · DECIDE** [BS-57] Whether to send a reset at every startup instead of only after an unfinished task (step 5, points to note). Every user would get the reset notice at each restart, and the task records could be removed.
+- 🟡 **P2 · BUILD** [BS-39] Write the 3 key behaviours, then stop using Redis. Redis is gone from the code, the Compose file and the documents since 2026-12-31. The images were rebuilt, both services started without Redis, and `config.ini` was cleaned up on 2027-01-01. The live test and deleting the Redis data folder remain (step 6). The gateway half is TG-12.
+- 🟢 **P2 · DECIDE** [BS-57] Whether to send a reset at every startup instead of only after an unfinished task (step 5, points to note). Settled on 2027-01-01: no reset is sent at startup, because chats now survive a restart (BS-40). The alternative would have sent every user the reset notice at each restart.
 - 🔴 **P2 · TEST** [BS-47] Run a sustained write test on the SSD, then reboot and confirm that every container starts. Docker is not ordered after the `/mnt/rpi_pool` mount, so it may start before the SSD is ready.
-- 🔴 **P2 · BUILD** [BS-40] Remove the startup deletion and the reset of every chat, resume Claude sessions, and re-run unfinished tasks.
+- 🟡 **P2 · BUILD** [BS-40] Remove the startup deletion and the reset of every chat, resume Claude sessions, and re-run unfinished tasks. Resuming was built on 2027-01-01 and used from the next restart. It was tested with real Claude in throwaway containers: a lost client, a new container, a resume after `/compact`, an unknown session ID, and a cleared session. The startup deletion and the reset of every chat were commented out the same day to try a restart on the live bot. The bot resumed the saved Claude session and no chat was reset, so both functions were removed, as you asked. Each task's message is now saved with its record, used from the next restart and tested on a temporary `postgres:18.6` container. A record is now removed as soon as the reply or error is published, before `completed` is sent, so a failed `completed` cannot cause a second answer later. This includes a poll or a reply with buttons: the gateway keeps the task open, and the user's answer records it again. If nothing could be published, the record is kept. Having RabbitMQ keep each message until it is answered was considered instead, but it changes how every message is consumed and could redeliver one still being answered. `rerun_unfinished_tasks()` now re-runs each unfinished task once at startup, before the consumer starts, with a session's tasks combined into one turn. A task interrupted twice, older than `TASK_RERUN_MAX_AGE_SECONDS` (24 hours) or without a saved message is closed with an error asking the user to send it again. Tested on 2027-01-01 with the real application, `postgres:18.6` and RabbitMQ in separate containers, and only Claude replaced by a stub: one and two kills during a reply, messages waiting in the inbox, an unanswered poll, an expired task, a redelivered message and a normal restart. **Still to build:** save a combined batch under its last task. The same test confirmed the gap: a crash while answering a combined batch re-runs only its last message, and the earlier ones are lost without a notice. A live test also remains.
+- 🔴 **P3 · DECIDE** When to delete Claude's saved chats. Clearing a session removes its ID, so the chat can no longer be resumed, but its text stays in `bot_directory/claude` and nothing removes it.
 - 🔴 **P2 · BUILD** [BS-41] Workspace, note tools and `MEMORY.md`. Update the persona, which says it cannot access files or remember. Needs TG-11.
 - 🔴 **P2 · BUILD** [BS-42] Daily summary and consolidation, catching up after a missed run.
 - 🔴 **P2 · BUILD** [BS-43] Store media in the workspace instead of the session directory, with the 100 GB limit and removal of the oldest.
@@ -828,7 +828,7 @@ Added from the existing plan, so that the end of the move can be tracked too.
 - `process_message()` routes `session_compact_request` to the session's own worker. `_process_items()` in `session_worker.py` runs it in order, between the messages around it.
 - `compact_session()` in `agent_interface.py` checks that the provider is Claude and sends `/compact`.
 - `execute_session_compact()` in `call_dispatch_handler.py` sends one of two fixed replies and closes the task.
-- Claude clients on the OAuth path are created with `no-session-persistence`.
+- Claude clients on the OAuth path were created with `no-session-persistence`. It was removed on 2027-01-01, as you asked, once `~/.claude` was writable, so that chats can be resumed (section 20, BS-40). Compaction was tested again without it and works.
 - Tested in the container with real Claude, and with RabbitMQ and Redis replaced by stand-ins. A 7,040-token chat was compacted and a fact from before it was remembered.
 - Tested on the live bot. On SDK 0.2.152 the chat went from 19,487 tokens to 11,967 in the next message, and compaction took 69 seconds. On 0.2.199 it went from 11,422 to 7,300 in 11 seconds, and a fact from before it was remembered.
 - `get_context_usage()` in `agent_interface.py` reads a live session's context window usage. It goes through `claude_interface.py` to `context_usage_via_service()` in `claude_session_service.py`.
@@ -841,11 +841,11 @@ Added from the existing plan, so that the end of the move can be tracked too.
 - A session below the limit is not compacted, and the user gets the normal "has gathered some thoughts" reply at once. The log says that it was skipped.
 - The same happens when the size cannot be read, which covers a new session, any provider other than Claude, and API key access. "Gather thoughts" therefore never compacts with an API key.
 - A compaction that fails gives the "couldn't gather any thoughts" reply. The reason is only in the log.
-- The API key path still saves to `~/.claude`, because it resumes each chat from there. It needs that folder to be writable for normal chat memory.
+- Both the OAuth and API key paths save to `~/.claude` and resume each chat from there, so that folder must be writable for compaction and normal chat memory.
 
 **Why**
 - The command does not go through the Call pipeline. That would add the tool instructions to `/compact`, and its result would be sent back to Claude as invalid JSON, which costs tokens.
-- With the folder owned by `root`, `/compact` failed with `EACCES`. You asked to try without changing the permission, and not saving to disk removes the need to write there. Nothing is lost, because the OAuth path never resumed from disk.
+- With the folder owned by `root`, `/compact` failed with `EACCES`. You asked to try without changing the permission, and not saving to disk removed the need to write there. Nothing was lost, because the OAuth path did not resume from disk at the time. The permission was corrected on 2027-01-01, so this workaround is gone.
 - `is_error` is not used to detect a failure, because it was `False` when compaction failed.
 - You asked for a small chat to be reported as done straight away, because compacting it costs more tokens than it saves.
 

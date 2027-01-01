@@ -59,9 +59,30 @@ bs_dev_build_docker()
     docker build -f Dockerfile.dev -t "${CHATBOT_BOT_SANCTUARY_DEV_IMAGE_NAME}" .
 }
 
+# Creates bot_directory if it is missing, and gives everything in it to the container's user.
+bs_set_bot_directory_owner()
+{
+    local bot_directory="${1}"
+    # Matches APP_UID and APP_GID in the Dockerfiles.
+    local owner_uid=1000
+    local owner_gid=1000
+
+    if [[ ! -d "${bot_directory}/claude" ]]; then
+        mkdir -p "${bot_directory}/claude" 2>/dev/null || sudo mkdir -p "${bot_directory}/claude"
+    fi
+
+    if [[ -n "$(find "${bot_directory}" \( ! -uid "${owner_uid}" -o ! -gid "${owner_gid}" \) -print -quit)" ]]; then
+        echo "SYSTEM: sudo is required to change the owner of ${bot_directory}"
+        sudo chown -R "${owner_uid}:${owner_gid}" "${bot_directory}"
+    fi
+}
+
 bs_dev_run_docker()
 {
     local dev_path="${1:-}"
+    if [[ -n "${dev_path}" ]]; then
+        bs_set_bot_directory_owner "${dev_path}/bot_directory"
+    fi
     bs_dev_remove_docker
     docker_network_check
     if [[ -n "${dev_path}" ]]; then

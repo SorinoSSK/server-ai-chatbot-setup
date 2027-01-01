@@ -26,7 +26,7 @@ Condensed on 2026-12-28 from a longer record. Obsolete items were removed, and d
 | 12 | Failed-delivery retry and message length | 🟡 Ongoing | Caption overflow (TG-03) |
 | 13 | `billing_exhausted` message and button | 🔴 Open | Decide the button's action (TG-07) |
 | 14 | Captioned media sent straight away | 🟡 Ongoing | Live test (TG-01) |
-| 15 | Postgres and `workspace_id` | 🟡 Ongoing | Rebuild and start the gateway without Redis (TG-12) |
+| 15 | Postgres and `workspace_id` | 🟡 Ongoing | Test the live gateway without Redis (TG-12) |
 | 16 | Start-up and shutdown concerns | 🟡 Ongoing | Publish retry (TG-20) |
 | 17 | "Gather thoughts" command | 🟡 Ongoing | Live test (TG-23) |
 
@@ -42,7 +42,7 @@ Condensed on 2026-12-28 from a longer record. Obsolete items were removed, and d
 | TG-07 | P2 | DECIDE | What the `billing_exhausted` button does | 13 |
 | TG-09 | P2 | DECIDE, BUILD | A separate whitelist for `coding_allowed` | 3 |
 | TG-10 | P2 | BUILD, DOC | The `billing_exhausted` message and button (blocked by TG-07) | 13 |
-| TG-12 | P2 | BUILD | Write the 9 gateway key behaviours on Postgres and stop using Redis (rebuilding the image and a live start remain, switch-over blocked by `bot_sanctuary` BS-47) | 15 |
+| TG-12 | P2 | BUILD | Write the 9 gateway key behaviours on Postgres and stop using Redis (live since 2027-01-01, the live test remains) | 15 |
 | TG-11 | P2 | BUILD | A permanent `workspace_id` per chat (blocked by TG-12 and `bot_sanctuary` BS-33) | 15 |
 | TG-20 | P2 | BUILD | Retry a publish when RabbitMQ's host name cannot be found | 16 |
 | TG-23 | P2 | TEST | The "gather thoughts" command on a live bot | 17 |
@@ -532,12 +532,12 @@ Nine Redis keys become five tables, because the waiting resets and the alert sta
   - 🟢 3.8.3 The mark is deleted together with the session, so a crash before that repeats the reset instead of losing it. The trigger is cleared once no session is waiting.
   - 🟢 3.8.4 If Postgres is lost when a task finishes, the error is logged and the session stays marked. Raising it would process the message again and repeat an error reply to the user. The reset then waits for the one-hour limit or the next startup.
   - 🟡 3.8.7 Known limits. One time applies to every session, so a second reset restarts the hour for those already waiting. If the last waiting session finishes at the moment a new reset starts, the new time can be cleared and the new reset is forced early, but not lost.
-- 🟡 **Step 3.9** `tier2_alert_armed` → `tier2_alert_armed` in `gateway_persistent`. Read and set the flag. Functions: `get_tier2_alert_armed()`, `set_tier2_alert_armed()`. The column (step 2.6) and both functions in `utils_postgres/persistent.py` replaced the Redis ones on 2026-12-31. The gateway no longer connects to Redis once it is restarted with this code.
+- 🟢 **Step 3.9** `tier2_alert_armed` → `tier2_alert_armed` in `gateway_persistent`. Read and set the flag. Functions: `get_tier2_alert_armed()`, `set_tier2_alert_armed()`. The column (step 2.6) and both functions in `utils_postgres/persistent.py` replaced the Redis ones on 2026-12-31. The gateway has run without Redis since its restart on 2027-01-01.
   - 🟢 3.9.1 Read the flag at startup. Done on 2026-12-31. A failed read is raised, so the startup step is repeated until Postgres answers. The first plan treated a failure as armed, which could lose a recovery notice.
   - 🟢 3.9.2 Set the flag. Done on 2026-12-31. `_save_tier2_alert_state()` in `error_handling.py` logs a failed save instead of raising it, because the Postgres functions raise errors where the Redis ones returned `False`. Otherwise a database outage would stop the alert from being sent. After a failed save, a restart loads the previous state, so one recovery notice can be lost or repeated.
   - 🟢 3.9.3 Test that an alert left open before a restart still gets its recovery notice. Done on 2026-12-31 with a real database, a simulated restart, and stand-ins for RabbitMQ and Telegram. The live test is TG-05.
-  - 🟡 3.9.4 Remove what is left of Redis in the gateway. The connect and close steps, `utils_redis/`, the `redis` package and the `REDIS_*` settings were removed on 2026-12-31. `REDIS_TASK_MAPPING_TTL_SECONDS` sets when a task in Postgres expires, so it was renamed to `TASK_MAPPING_TTL_SECONDS` and is still 24 hours. Every module was imported with the `redis` package blocked to confirm that none needs it. The gateway's Redis login and its `depends_on` were removed from `compose.dev.yml` and `setup.sh` on the same day, and the README and the sequence diagram describe Postgres instead. Still to do: rebuild the image, which still contains the package, recreate the container, and check that it starts without Redis.
-  - 🟢 3.9.5 Keep the Redis container, its health check and the account the check logs in with, as you asked on 2026-12-31. `bot_sanctuary` stopped using Redis later the same day, so you then asked for all of it to be removed. The service, the check and the accounts are gone from `compose.dev.yml`. The running container is removed at the switch-over (`bot_sanctuary/CODE_TODO.md` section 20, step 6.4).
+  - 🟢 3.9.4 Remove what is left of Redis in the gateway. The connect and close steps, `utils_redis/`, the `redis` package and the `REDIS_*` settings were removed on 2026-12-31. `REDIS_TASK_MAPPING_TTL_SECONDS` sets when a task in Postgres expires, so it was renamed to `TASK_MAPPING_TTL_SECONDS` and is still 24 hours. Every module was imported with the `redis` package blocked to confirm that none needs it. The gateway's Redis login and its `depends_on` were removed from `compose.dev.yml` and `setup.sh` on the same day, and the README and the sequence diagram describe Postgres instead. On 2027-01-01 the image was rebuilt without the package, and the recreated container started without Redis and read the alert state from Postgres.
+  - 🟢 3.9.5 Keep the Redis container, its health check and the account the check logs in with, as you asked on 2026-12-31. `bot_sanctuary` stopped using Redis later the same day, so you then asked for all of it to be removed. The service, the check and the accounts are gone from `compose.dev.yml`. You removed the running container on 2027-01-01 (`bot_sanctuary/CODE_TODO.md` section 20, step 6.4).
 
 Rules that apply to all of step 3:
 - Each function repeats its `with request_postgres_connection()` block a limited number of times after an `OperationalError`, then returns its usual failure value. The settings for this replace `REDIS_TASK_MAX_ATTEMPTS` and `REDIS_TASK_RETRY_DELAY`.
@@ -587,7 +587,7 @@ The full plan is in `bot_sanctuary/CODE_TODO.md` section 20. The gateway takes p
 
 **Still open**
 - 🟢 **P2 · BUILD** [TG-14] Create the tables at startup. Done on 2026-12-31. Five tables hold everything: sessions, tasks, drafts, polls and persistent. Of the 6 first planned, `gateway_pending_resets` and `gateway_alert_state` are not needed (steps 2.5 and 2.6), and `gateway_persistent` was added.
-- 🟡 **P2 · BUILD** [TG-12] Write the 9 key behaviours, keeping the retry, locking and expiry of the Redis layer, then stop using Redis. The alert state moved on 2026-12-31. Redis is gone from the code, the deployment files and the documentation. Rebuilding the image and a live start remain (step 3.9.4), with the open points in step 3.
+- 🟡 **P2 · BUILD** [TG-12] Write the 9 key behaviours, keeping the retry, locking and expiry of the Redis layer, then stop using Redis. The alert state moved on 2026-12-31. Redis is gone from the code, the deployment files and the documentation. The rebuilt image has been live since 2027-01-01 (step 3.9.4). The live test (`bot_sanctuary/CODE_TODO.md` section 20, step 6.2.3) and the open points in step 3 remain.
 - 🟢 **P2 · BUILD** [TG-15] Add the clean-up thread for expired tasks, drafts and polls. Done on 2026-12-30.
 - 🟢 **P2 · BUILD** Keep the pending-reset ceiling thread running after an error. Done on 2026-12-30. `_pending_reset_ceiling_loop()` logs the error and tries again on the next round. Before, one uncaught error stopped it until the gateway restarted, and the Postgres functions raise errors where the Redis ones handled their own.
 - 🟢 **P2 · BUILD** [TG-21] Keep a message from `bot_sanctuary` when Postgres is away for more than a few seconds. Found and done on 2026-12-30.

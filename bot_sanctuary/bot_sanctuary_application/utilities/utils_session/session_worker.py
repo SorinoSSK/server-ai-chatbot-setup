@@ -7,7 +7,7 @@
 # Features    :
 #   - SessionWorker - one long-lived worker per session_id, coalescing queued messages into combined turns.
 #   - Session registry management, including per-session on-disk directory lifecycle.
-#   - Startup crash-recovery sweep requesting a session reset for sessions left dangling by a prior run.
+#   - Startup re-run of every task a prior run left unfinished, once per task.
 #   - Admin-triggered and optional scheduled global session resets.
 #   - Graceful per-session and application-wide shutdown that drains outstanding work before exiting.
 #   - Hands each coalesced batch off to utils_calls/call_dispatch_handler.py for the actual Call pipeline run -
@@ -26,11 +26,8 @@
 #   - _process_batch() also only ever attempts repository_pull.extract_repository_reference() when
 #     coding_allowed is True - a session without it never reaches the classifier at all, mirroring the same
 #     tiered-access gate as the Call pipeline's own handoff enforcement (§6 Phase 2, CODE_TODO.md).
-#   - clear_all_session_directories()/clear_session_directory() only ever iterate/remove under settings.SESSION_DIR
-#     - settings.WORKSPACE_DIR (a sibling of SESSION_DIR under DATA_DIR, see config.py) is structurally
-#     untouched by either, deliberately - a repository workspace's own lifetime is the application's, not a
-#     session's, and neither function should ever be changed to reach into it (§6 Phase 1 plan, CODE_TODO.md).
-#   - See README.md for the full coalescing, crash-recovery, and session reset design.
+#   - clear_session_directory() only ever removes under settings.SESSION_DIR - settings.WORKSPACE_DIR (a sibling of SESSION_DIR under DATA_DIR, see config.py) is structurally untouched by it, deliberately - a repository workspace's own lifetime is the application's, not a session's, and the function should never be changed to reach into it (§6 Phase 1 plan, CODE_TODO.md).
+#   - See README.md for the full coalescing, task tracking, and session reset design.
 #
 # =============================================================================
 # I M P O R T   H E A D E R
@@ -47,12 +44,18 @@ from ..utilities import application_time
 from ..utils_agents.agent_interface import terminate_session
 from ..utils_calls import call_dispatch_handler
 from ..utils_workspace import repository_pull
-from ..utils_postgres.active_task import mark_task_active, mark_task_complete, sweep_orphaned_sessions
+from ..utils_postgres.active_task import UnfinishedTask, get_unfinished_tasks, mark_task_active, mark_task_complete, mark_task_rerun
 
 # =============================================================================
 # G L O B A L   V A R I A B L E
 
 logger = logging.getLogger(__name__)
+
+# Task payload fields that can hold a media URL.
+_MEDIA_URL_FIELDS = ("image_url", "video_url", "file_url")
+
+# Messages handled by rerun_unfinished_tasks(), so a redelivered copy of one is not processed again.
+_rerun_messages: list[dict] = []
 
 _sessions: dict[str, "SessionWorker"] = {}
 _sessions_lock = threading.Lock()
@@ -119,33 +122,6 @@ def clear_session_directory(session_id: str) -> None:
     else:
         logger.info(f"Removed on-disk session directory for session_id={session_id}.")
 
-def clear_all_session_directories() -> None:
-    """
-    Removes every on-disk session directory under SESSION_DIR, unconditionally.
-
-    Guarantees every session is reset on every bot_sanctuary startup, not only on an explicit session reset.
-
-    Args:
-        None
-
-    Returns:
-        None
-
-    Notes:
-        - Intended to run once, as the very first step of initialise_application(), before any worker exists.
-        - A no-op (logged) if SESSION_DIR doesn't exist yet.
-    """
-    if not settings.SESSION_DIR.is_dir():
-        logger.info("SESSION_DIR does not exist yet - nothing to clear at startup.")
-    else:
-        cleared = 0
-        for session_root in settings.SESSION_DIR.iterdir():
-            if session_root.is_dir():
-                clear_session_directory(session_root.name)
-                cleared += 1
-
-        logger.info(f"Startup sweep cleared {cleared} leftover session director{'y' if cleared == 1 else 'ies'} under SESSION_DIR.")
-
 def remove_session_worker(session_id: str) -> "SessionWorker | None":
     """
     Removes and returns the SessionWorker owning session_id, if one exists.
@@ -164,9 +140,9 @@ def remove_session_worker(session_id: str) -> "SessionWorker | None":
     with _sessions_lock:
         return _sessions.pop(session_id, None)
 
-def resync_orphaned_sessions() -> None:
+def rerun_unfinished_tasks() -> None:
     """
-    Requests a session reset from telegram_gateway for every session left dangling by a prior run.
+    Re-runs every task a prior run left unfinished, or asks the user to resend it if it cannot be re-run.
 
     Args:
         None
@@ -174,38 +150,49 @@ def resync_orphaned_sessions() -> None:
     Returns:
         None
 
+    Raises:
+        OperationalError:
+            If the unfinished tasks cannot be read.
+
     Notes:
         - Intended to run once at startup, before the message consumer starts.
-        - A failed request leaves that session's entries untouched, to be retried on the next startup.
-        - See README.md for the crash-recovery design and its known interim limitations.
+        - A task is re-run once only, and not if it has expired or has no saved message.
+        - A session's tasks are re-run together, oldest first, as one turn.
+        - Errors are published before anything is queued, so the step can safely be repeated if RabbitMQ is lost.
     """
     from ..utils_queue.queue import RabbitMQPublisher
 
-    active = sweep_orphaned_sessions()
-    if not active:
-        logger.info("No orphaned sessions found at startup - nothing to resync.")
+    tasks = get_unfinished_tasks()
+    if not tasks:
+        logger.info("No unfinished tasks found at startup - nothing to re-run.")
     else:
-        by_session: dict[str, list[str]] = {}
-        for task_id, session_id in active.items():
-            by_session.setdefault(session_id, []).append(task_id)
+        _rerun_messages.extend(message for task in tasks for message in task.messages if message not in _rerun_messages)
 
+        by_session: dict[str, list[UnfinishedTask]] = {}
         publisher = RabbitMQPublisher()
         try:
-            for session_id, task_ids in by_session.items():
-                if publisher.publish({"task_id": task_ids[0], "type": "session_reset"}):
-                    for task_id in task_ids:
-                        mark_task_complete(task_id)
-                    logger.warning(
-                        f"Requested session_reset for orphaned session_id={session_id} "
-                        f"({len(task_ids)} task_id(s) left dangling by a prior run)."
-                    )
+            for task in tasks:
+                if task.messages and task.attempts == 0 and not task.expired:
+                    by_session.setdefault(task.session_id, []).append(task)
+                elif publisher.publish({
+                    "task_id": task.task_id,
+                    "session_id": task.session_id,
+                    "type": "error",
+                    "error_type": "task_interrupted",
+                    "message": "I was interrupted before I could answer. Please send that again."
+                }):
+                    mark_task_complete(task.task_id)
+                    logger.warning(f"Closed unfinished task_id={task.task_id} for session_id={task.session_id} without a re-run (attempts={task.attempts}, expired={task.expired}, messages={len(task.messages)}).")
                 else:
-                    logger.error(
-                        f"Failed to request session_reset for orphaned session_id={session_id} - "
-                        f"will retry on next application startup."
-                    )
+                    logger.error(f"Failed to close unfinished task_id={task.task_id} for session_id={task.session_id} - will retry on next application startup.")
         finally:
             publisher.close()
+
+        for session_id, session_tasks in by_session.items():
+            for task in session_tasks:
+                mark_task_rerun(task.task_id)
+            get_or_create_session_worker(session_id).resubmit([message for task in session_tasks for message in task.messages])
+            logger.warning(f"Re-running {len(session_tasks)} unfinished task(s) for session_id={session_id}.")
 
 def session_clear_response(task_id: str) -> None:
     """
@@ -523,6 +510,23 @@ def shutdown_all_session_workers() -> None:
             else:
                 logger.info(f"SessionWorker for session_id={worker.session_id} finished its last task and stopped cleanly.")
 
+def redact_media_urls(item: dict) -> dict:
+    """
+    Copies a task payload with its media URLs blanked, so that it can be stored.
+
+    Args:
+        item (dict):
+            A decoded queue message.
+
+    Returns:
+        dict:
+            A copy of item, with every media URL it carries replaced by an empty string.
+
+    Notes:
+        - A media URL embeds telegram_gateway's bot token, so it must never be stored.
+    """
+    return {key: "" if key in _MEDIA_URL_FIELDS else value for key, value in item.items()}
+
 def _extract_item_text(item: dict) -> str:
     """
     Resolves the readable instruction text for a single coalesced batch item.
@@ -640,6 +644,7 @@ class SessionWorker:
 
         self.session_id = session_id
         self.session_dir = settings.SESSION_DIR / session_id
+        # Each entry is a list of messages.
         self.inbox: queue.Queue = queue.Queue(maxsize=settings.SESSION_INBOX_MAX_SIZE)
         self.dispatch_queue: queue.Queue = queue.Queue()
         self._publisher = RabbitMQPublisher()
@@ -662,7 +667,7 @@ class SessionWorker:
 
     def submit(self, data: dict) -> bool:
         """
-        Queues a task payload for this session, marking its task_id durably active first.
+        Queues a task payload for this session, durably recording its task_id and message first.
 
         Args:
             data (dict):
@@ -670,15 +675,21 @@ class SessionWorker:
 
         Returns:
             bool:
-                True if queued successfully; otherwise False if the inbox is full.
+                True if queued successfully or already handled at startup; otherwise False if the inbox is full.
 
         Notes:
             - A full inbox drops the newest arrival and logs it critically, rather than blocking the shared message consumer.
             - The record is removed again if the inbox is full.
+            - A message already handled by rerun_unfinished_tasks() is skipped once, since RabbitMQ redelivers one that was not acknowledged.
         """
         task_id = data.get("task_id")
-        if task_id:
-            mark_task_active(task_id, self.session_id)
+        message = redact_media_urls(data)
+        if message in _rerun_messages:
+            _rerun_messages.remove(message)
+            logger.warning(f"Skipped a redelivered message for session_id={self.session_id} (task_id={task_id}) - already handled at startup.")
+            return True
+        elif task_id:
+            mark_task_active(task_id, self.session_id, message=message)
         else:
             logger.error(
                 f"Received session-routed message with missing task_id for session_id={self.session_id} - "
@@ -686,7 +697,7 @@ class SessionWorker:
             )
 
         try:
-            self.inbox.put_nowait(data)
+            self.inbox.put_nowait([data])
         except queue.Full:
             logger.critical(
                 f"Session inbox full (session_id={self.session_id}, max={settings.SESSION_INBOX_MAX_SIZE}) - "
@@ -697,6 +708,22 @@ class SessionWorker:
             return False
         else:
             return True
+
+    def resubmit(self, messages: list[dict]) -> None:
+        """
+        Queues messages that are already recorded, to be processed together.
+
+        Args:
+            messages (list[dict]):
+                Saved task payloads belonging to this session, oldest first.
+
+        Returns:
+            None
+
+        Notes:
+            - Takes one place in the inbox, however many messages there are.
+        """
+        self.inbox.put(messages)
 
     def stop(self) -> None:
         """
@@ -772,10 +799,10 @@ class SessionWorker:
                 else:
                     continue
             else:
-                batch = [first]
+                batch = list(first)
                 while True:
                     try:
-                        batch.append(self.inbox.get_nowait())
+                        batch.extend(self.inbox.get_nowait())
                     except queue.Empty:
                         break
 
@@ -843,17 +870,18 @@ class SessionWorker:
         if not task_ids:
             logger.error(f"session_id={self.session_id}: coalesced batch contained no usable task_id - dropped: {batch}")
         else:
-            if len(task_ids) > 1:
+            final_task_id = task_ids[-1]
+            intermediate_task_ids = [task_id for task_id in task_ids if task_id != final_task_id]
+            if intermediate_task_ids:
                 threading.Thread(
                     target=_close_intermediate_task_ids,
-                    args=(task_ids[:-1], self.session_id),
+                    args=(intermediate_task_ids, self.session_id),
                     daemon=True,
                     name=f"SessionWorker-{self.session_id}-closer"
                 ).start()
             else:
-                logger.debug(f"session_id={self.session_id}: single-message batch (task_id={task_ids[0]}) - no intermediate task_ids to close.")
+                logger.debug(f"session_id={self.session_id}: single-task batch (task_id={final_task_id}) - no intermediate task_ids to close.")
 
-            final_task_id = task_ids[-1]
             combined_text = "\n".join(text for text in (_extract_item_text(item) for item in batch) if text.strip())
             coding_allowed = _extract_coding_allowed(batch, final_task_id)
 

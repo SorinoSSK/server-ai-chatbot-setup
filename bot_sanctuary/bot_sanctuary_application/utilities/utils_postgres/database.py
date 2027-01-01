@@ -412,7 +412,7 @@ def _clear_queue() -> bool:
 
 def initialise_database() -> None:
     """
-    Creates the application's tables if they do not exist, and the single sanctuary_alert_throttle row if it is empty.
+    Creates the application's tables and any missing column, and the single sanctuary_alert_throttle row if it is empty.
 
     Args:
         None
@@ -436,6 +436,10 @@ def initialise_database() -> None:
                     session_id TEXT NOT NULL,
                     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
                 );
+
+                ALTER TABLE sanctuary_active_tasks
+                    ADD COLUMN IF NOT EXISTS payload JSONB,
+                    ADD COLUMN IF NOT EXISTS attempts INTEGER NOT NULL DEFAULT 0;
 
                 -- There should only be one row in this table at any point in time.
                 CREATE TABLE IF NOT EXISTS sanctuary_alert_throttle (
